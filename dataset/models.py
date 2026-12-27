@@ -36,7 +36,7 @@ WRITE_MODES = ("overwrite", "append", "upsert", "append_dedup")
 REVIEW_STATUSES = ("not_required", "pending_review", "approved", "rejected")
 CHANGESET_TYPES = ("baseline", "run")
 ROW_CHANGE_TYPES = ("added", "updated", "deleted")
-PIPELINE_ENGINES = ("n8n", "python")
+PIPELINE_ENGINES = ("n8n", "python", "sql")
 PIPELINE_STATUSES = ("draft", "published", "archived")
 IMPORT_JOB_STATUSES = (
     "queued",
@@ -300,7 +300,7 @@ class PipelineRecord(Base):
         String(64), default="通用", server_default="通用", comment="业务领域"
     )
     description: Mapped[str] = mapped_column(Text, default="", server_default="", comment="说明")
-    engine: Mapped[str] = mapped_column(String(16), comment="执行引擎：n8n / python")
+    engine: Mapped[str] = mapped_column(String(16), comment="执行引擎：n8n / python / sql")
     status: Mapped[str] = mapped_column(String(16), default="draft", comment="状态")
     enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), comment="是否启用；只有已发布才能启用"
@@ -592,6 +592,7 @@ class PipelineRunRecord(Base):
 
     __tablename__ = "pipeline_runs"
     __table_args__ = (
+        Index("uq_pipeline_runs_task_trigger", "task_id", "trigger_id", unique=True),
         Index("ix_pipeline_runs_pipeline_created", "pipeline_id", "created_at"),
         Index("ix_pipeline_runs_task_created", "task_id", "created_at"),
         Index("ix_pipeline_runs_created", "created_at"),
@@ -616,6 +617,9 @@ class PipelineRunRecord(Base):
     trigger_type: Mapped[str | None] = mapped_column(
         String(16), nullable=True, comment="触发方式：manual / scheduled"
     )
+    trigger_id: Mapped[str | None] = mapped_column(
+        String(200), nullable=True, comment="任务内唯一的触发标识，消息重投时复用，历史运行可为空"
+    )
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="开始时间"
     )
@@ -627,7 +631,12 @@ class PipelineRunRecord(Base):
         default=dict,
         server_default=text("'{}'::jsonb"),
         comment=(
-            "运行统计，含引擎执行信息、行数、产物与输出样本。curated_dataset_id 及其列表关联 datasets.id 主键，"
+            "运行统计及快照。triggered_by 中的任务ID关联 pipeline_tasks.id 主键，"
+            "triggered_by_user_id 关联 users.id 主键，"
+            "config_snapshot.pipeline_id 关联 pipelines.id 主键，"
+            "baseline_dataset_id、curated_dataset_id 及其列表关联 datasets.id 主键，"
+            "baseline_version_id 和输出的 dataset_version_id 关联 dataset_versions.id 主键，"
+            "sql_execution.data_source_id 关联 data_sources.id 主键，"
             "n8n_execution.file_asset_ids 关联 pipeline_file_assets.id 主键"
         ),
     )
@@ -760,6 +769,10 @@ class PipelineTaskRecord(Base):
         CheckConstraint(
             sql_in("schedule_type", TASK_SCHEDULE_TYPES), name="ck_pipeline_tasks_schedule_type"
         ),
+        CheckConstraint(
+            "max_rows_per_run IS NULL OR max_rows_per_run > 0",
+            name="ck_pipeline_tasks_max_rows_per_run",
+        ),
         CheckConstraint(sql_in("status", TASK_STATUSES), name="ck_pipeline_tasks_status"),
         {"schema": "pipeline", "comment": "数据任务表"},
     )
@@ -790,11 +803,22 @@ class PipelineTaskRecord(Base):
     cursor_column: Mapped[str] = mapped_column(
         String(200), default="", server_default="", comment="增量游标列"
     )
+    max_rows_per_run: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="每次运行最多读取的行数，空值表示不限制"
+    )
     last_cursor_value: Mapped[str] = mapped_column(
         Text, default="", server_default="", comment="上次成功运行推进到的水位"
     )
+    cursor_key: Mapped[list[str] | None] = mapped_column(
+        MutableList.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment="上次成功读取的末行主键值，按发布契约主键顺序排列，供同水位续读，空值表示无额外位置",
+    )
     schedule_type: Mapped[str] = mapped_column(
         String(16), default="MANUAL", server_default="MANUAL", comment="调度方式"
+    )
+    schedule_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", comment="调度计划版本，用于识别过期的定时触发"
     )
     cron_expression: Mapped[str] = mapped_column(
         String(100), default="", server_default="", comment="Cron 表达式（标准 5 段）"

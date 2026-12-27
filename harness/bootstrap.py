@@ -12,9 +12,8 @@
 import ipaddress
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -31,11 +30,12 @@ from harness.adapters.mcp.oauth_state import LocalOAuthStateStore, RedisOAuthSta
 from harness.adapters.mcp.provider import McpProviderLimits, McpToolProvider
 from harness.adapters.mcp.runtime import McpRuntime, McpRuntimeLimits
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
-from harness.adapters.models.factory import create_model_client, resolve_subagent_model
-from harness.adapters.models.resolver import DatabaseModelResolver
+from harness.adapters.models.factory import resolve_subagent_model
+from harness.adapters.models.resolver import DatabaseModelResolver, resolve_env_model
 from harness.adapters.reviewers.policy_reviewer import PolicyReviewer
 from harness.adapters.sandbox.cube.driver import CubeSandboxDriver, CubeSettings
 from harness.adapters.sandbox.host.driver import HostSandboxDriver
+from harness.adapters.tools.builtin.skill import SkillRunTool, context_skill_tools
 from harness.adapters.tools.builtin_provider import builtin_tool_set
 from harness.app.agent_service import AgentService
 from harness.app.mcp_admin import McpAdminService
@@ -68,9 +68,7 @@ from runtime.subagent import SubAgentRunner
 from runtime.team import TeamRuntime
 from runtime.teammate import TeammateRunner
 from runtime.workflow import WorkflowRuntime
-
-if TYPE_CHECKING:
-    pass
+from session.contexts import builtin_skill_contexts, register_context_tools
 
 
 @cache
@@ -297,11 +295,6 @@ async def close_sandbox_driver() -> None:
         await driver.aclose()
 
 
-def _env_compact_model() -> ResolvedModel:
-    """会话没有解析出压缩模型时，按 .env 的 compact 场景现建客户端。"""
-    return ResolvedModel.from_client(create_model_client(scenario="compact"))
-
-
 @dataclass(frozen=True)
 class Harness:
     """一套完整装配：每个字段是一项可替换的实现，按执行或读入口现建的依赖以工厂函数给出。
@@ -385,12 +378,18 @@ class Harness:
             tools=self.tools,
             tool_resolver=self.tool_resolver(),
             compact_model=self.compact_model,
+            team_for=lambda: self.team_runtime(llm=llm, memory=memory),
+            workflow_for=lambda: self.workflow_runtime(
+                user_id=user_id, workspace_id=workspace_id, llm=llm
+            ),
             subagents=self.subagent_launcher(self),
             sandboxes=self.sandbox_access(),
             wake=self.wake,
         )
 
-    def team_runtime(self) -> TeamRuntime:
+    def team_runtime(
+        self, *, llm: ModelClient | None = None, memory: MemoryProvider | None = None,
+    ) -> TeamRuntime:
         """装配 lead、Workflow 与队友运行时。
 
         运行以会话所有者的身份执行，lead 运行时、Workflow 运行时、子代理运行器与队友执行体按本装配现建；
@@ -398,13 +397,15 @@ class Harness:
         """
 
         def lead(user_id: UUID, workspace_id: UUID) -> AgentRuntime:
-            return self.agent_runtime(user_id=user_id, workspace_id=workspace_id)
+            return self.agent_runtime(
+                user_id=user_id, workspace_id=workspace_id, llm=llm, memory=memory,
+            )
 
         def workflow(user_id: UUID, workspace_id: UUID) -> WorkflowRuntime:
             return self.workflow_runtime(user_id=user_id, workspace_id=workspace_id)
 
         return TeamRuntime(
-            runners=self.subagent_runner,
+            runners=partial(self.subagent_runner, llm=llm, memory=memory),
             teammates=self.teammate_runner,
             lead=lead,
             workflow=workflow,
@@ -581,7 +582,7 @@ def builtin_harness() -> Harness:
         subagent_reviewer=lambda permissions: PolicyReviewer.for_subagent(
             permissions, policy_source=tools
         ),
-        compact_model=_env_compact_model,
+        compact_model=partial(resolve_env_model, "compact", None),
         subagent_model=resolve_subagent_model,
         subagent_launcher=IsolatedSubAgentLauncher,
         sandbox_driver=sandbox_driver,
@@ -597,5 +598,16 @@ def default_harness() -> Harness:
     return builtin_harness()
 
 
+def _register_context_skills() -> None:
+    """领域只声明技能名。两个读取工具共享授权，同名工作区脚本不能借用该授权。"""
+    for kind in builtin_skill_contexts():
+        tools = ToolSet(kind.tools).with_tools(*context_skill_tools(kind.key))
+        overrides = ()
+        if "SkillRun" not in kind.hidden_tools:
+            overrides = (SkillRunTool(readonly_skills=kind.builtin_skills),)
+        register_context_tools(kind.key, tools.tools, overrides=overrides)
+
+
 # 导入即登记进程级工具集：拿得到组装根，就一定能按名查到工具策略（同 database.engine 导入 registry）。
 register_platform_tools(platform_tool_set())
+_register_context_skills()

@@ -1,4 +1,4 @@
-"""主 Agent 从普通对话创建应用、选择草稿和读取本体发布版。"""
+"""主 Agent 从普通对话创建或选择应用，在工作区及开发会话中查询本体发布版。"""
 
 from __future__ import annotations
 
@@ -8,29 +8,55 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from application.context import create_development_session
+from application.context import (
+    APPLICATION_DEVELOPMENT_KIND,
+    create_development_session,
+    load_development_context,
+)
 from application.schemas import ApplicationCreateRequest, ApplicationDevelopRequest
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
 from core.events import RuntimeEvent
 from harness.adapters.tools.builtin.ontology import ontology_contract
-from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
+from harness.domain.tool import (
+    CONTEXT_LEADS,
+    LEAD_ONLY,
+    PydanticTool,
+    ReplayPolicy,
+    ToolContext,
+    tool_policy,
+)
 from ontology.service import OntologyService
 from ontology.snapshot import normalize_snapshot
 from session.service import SessionService
 
 
-async def _authorize(ctx: ToolContext, permission: Permission) -> tuple[UUID, UUID]:
+async def _authorize(
+    ctx: ToolContext, permission: Permission, *, development: bool = False
+) -> tuple[UUID, UUID]:
     if (
-        ctx.profile != "lead"
+        not ctx.is_context_lead
         or ctx.turn_id is None
         or ctx.workspace_id is None
         or ctx.user_id is None
     ):
         raise AgentException.message("应用工具仅供工作区主 Agent 调用", status_code=403)
     db = ctx.require_db()
-    await SessionService(db).require_write_access(ctx.session_id, ctx.user_id, ctx.workspace_id)
+    sessions = SessionService(db)
+    if development:
+        await sessions.require_turn_context(
+            ctx.session_id,
+            ctx.turn_id,
+            ctx.user_id,
+            ctx.workspace_id,
+            APPLICATION_DEVELOPMENT_KIND,
+            lock=False,
+        )
+    else:
+        if ctx.profile == "user_agent":
+            raise AgentException.message("该应用工具仅供系统默认 Agent 调用", status_code=403)
+        await sessions.require_write_access(ctx.session_id, ctx.user_id, ctx.workspace_id)
     await AuthorizationService(db).require(ctx.workspace_id, ctx.user_id, permission)
     return ctx.workspace_id, ctx.user_id
 
@@ -74,31 +100,116 @@ class ApplicationCatalogTool(PydanticTool):
 class ApplicationOntologyReleasesInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str | None = Field(default=None, description="按名称查找本体")
-    ontology_id: UUID | None = Field(default=None, description="列出指定本体的发布版")
-    ontology_release_id: UUID | None = Field(default=None, description="读取指定发布版的结构")
-    page: int = Field(default=1, ge=1, le=2**31 - 1)
+    name: str | None = Field(
+        default=None,
+        description="本体名称的全部或一部分，用于模糊搜索。仅在两个 ID 都省略时生效。",
+    )
+    ontology_id: UUID | None = Field(
+        default=None,
+        description=(
+            "本体的 UUID，可从本体列表的 items[].id 获取。"
+            "单独传入时列出该本体的已发布版本；同时传入发布版 ID 时校验版本归属。"
+        ),
+    )
+    ontology_release_id: UUID | None = Field(
+        default=None,
+        description=(
+            "发布版本的 UUID，可从本体列表的 items[].current_release_id 或版本列表的 "
+            "ontology_release_id 获取。传入后读取该发布版的对象字段、关系和动作参数。"
+        ),
+    )
+    page: int = Field(
+        default=1,
+        ge=1,
+        le=2**31 - 1,
+        description="工作区本体列表页码，从 1 开始，每页 50 条。仅在两个 ID 都省略时生效。",
+    )
+
+
+class ApplicationDevelopmentOntologyReleasesInput(ApplicationOntologyReleasesInput):
+    ontology_release_id: UUID | None = Field(
+        default=None,
+        description=(
+            "读取草稿契约时使用 ontology_bindings[].ontology_release_id，"
+            "仅在明确调整绑定时使用候选发布版 ID。"
+        ),
+    )
+    scope: Literal["workspace"] | None = Field(
+        default=None,
+        description="无 ID 和名称时默认只看当前草稿绑定。明确要列出工作区本体时传 workspace。",
+    )
 
 
 class ApplicationOntologyReleasesTool(PydanticTool):
     name = "application_ontology_releases"
     description = (
-        "创建或修改应用前查找本体及当前发布版。传 ontology_id 查看历史发布版，"
-        "传 ontology_release_id 查看对象字段、关系方向及动作参数。"
+        "创建或修改应用前查询当前工作区的本体和发布版本。"
+        "两个 ID 都省略时列出本体和当前发布版，传 name 可按名称缩小范围。"
+        "传 ontology_id 列出该本体的所有已发布版本，"
+        "传 ontology_release_id 读取指定发布版的对象字段、关系方向及动作参数。"
     )
     input_model = ApplicationOntologyReleasesInput
     policy = tool_policy(
         name,
         "read",
         bindable_profiles=LEAD_ONLY,
-        callable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
+    def __init__(self, *, development: bool = False) -> None:
+        self._development = development
+        if development:
+            self.input_model = ApplicationDevelopmentOntologyReleasesInput
+            self.description = (
+                "无参列出当前应用草稿绑定的本体名称、ID、发布版 ID 和版本号。"
+                "用 ontology_bindings 中的 ontology_release_id 查询对象字段、关系方向及动作参数。"
+                "仅在用户明确要求查找工作区本体或调整绑定时，传 name 搜索工作区，"
+                "或传 scope=workspace 分页列出全部本体。传 ontology_id 列出该本体的发布版本。"
+            )
+
     async def run(self, args: ApplicationOntologyReleasesInput, ctx: ToolContext) -> str:
-        workspace_id, user_id = await _authorize(ctx, Permission.APPLICATION_WRITE)
+        from application.service import ApplicationService
+
         db = ctx.require_db()
-        await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_READ)
+        authorization = AuthorizationService(db)
+        scope = None
+        if isinstance(args, ApplicationDevelopmentOntologyReleasesInput):
+            scope = args.scope
+        # 审核会补上默认页码，单独传页码也不能扩大查询范围。
+        list_bindings = (
+            self._development
+            and scope is None
+            and not (args.name or "").strip()
+            and args.ontology_id is None
+            and args.ontology_release_id is None
+        )
+        target = None
+        if ctx.plan_mode or list_bindings:
+            _, target = await load_development_context(db, ctx, lock=False)
+            assert ctx.workspace_id is not None and ctx.user_id is not None
+            workspace_id, user_id = ctx.workspace_id, ctx.user_id
+            await authorization.require(workspace_id, user_id, Permission.APPLICATION_WRITE)
+        else:
+            workspace_id, user_id = await _authorize(
+                ctx, Permission.APPLICATION_WRITE, development=self._development
+            )
+        await authorization.require(workspace_id, user_id, Permission.ONTOLOGY_READ)
+        if ctx.plan_mode:
+            assert target is not None
+            if args.ontology_release_id not in target.ontology_release_ids:
+                raise AgentException.message("规划期间只能查询草稿绑定的本体发布版", status_code=403)
+        elif target is not None:
+            bindings = await ApplicationService(db).ontology_bindings(
+                workspace_id, list(target.ontology_release_ids)
+            )
+            data = {
+                "scope": "application",
+                "application_id": target.application_id,
+                "application_version_id": target.application_version_id,
+                "ontology_bindings": [item.model_dump(mode="json") for item in bindings],
+            }
+            return json.dumps(data, ensure_ascii=False, default=str)
         service = OntologyService(db)
         if args.ontology_release_id is not None:
             contracts = await service.release_contracts(workspace_id, [args.ontology_release_id])

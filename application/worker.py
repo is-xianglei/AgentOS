@@ -13,6 +13,7 @@ from application.build_diagnostics import parse_build_diagnostics
 from application.build_types import BUILD_TOPIC, BuildClaim
 from application.development import DevelopmentError, prepare_development
 from application.retention import run_application_retention
+from application.workspace import cleanup_workspaces
 from core import object_storage
 from core.config import settings
 from core.storage_names import application_preview_key
@@ -74,7 +75,10 @@ class ApplicationBuildWorker:
 
         async with AsyncSessionLocal() as db:
             claim, delay = await ApplicationService(db).claim_build(
-                self.owner, _LEASE_SECONDS, build_id
+                self.owner,
+                _LEASE_SECONDS,
+                build_id,
+                runtime_template_ref=self.config.spec.template_ref,
             )
             await db.commit()
         if delay is not None:
@@ -118,10 +122,14 @@ class ApplicationBuildWorker:
                     await db.commit()
             except Exception:
                 logger.exception("恢复应用构建失败", extra={"worker_id": self.owner})
+            try:
+                await cleanup_workspaces(self.driver)
+            except Exception:
+                logger.exception("扫描退役应用开发卷失败，执行节点=%s", self.owner)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
 
-    async def _load_artifact(self, claim: BuildClaim) -> tuple[bytes, bool]:
+    async def _load_artifact(self, claim: BuildClaim) -> bytes:
         from application.repository import ApplicationRepository
 
         async with AsyncSessionLocal() as db:
@@ -135,14 +143,14 @@ class ApplicationBuildWorker:
                 raise ValueError("构建引用的源码不可用")
         data = await actions.read_source(source)
         if source.id == baseline.id:
-            return data, True
+            return data
         original = await actions.read_source(baseline)
         verified = await asyncio.to_thread(
             actions.normalize_source, data, original, template.protected_files
         )
         if verified != data:
             raise ValueError("构建源码缺少固定的模板文件")
-        return data, False
+        return data
 
     async def _execute(self, claim: BuildClaim) -> None:
         token = claim.token
@@ -152,9 +160,7 @@ class ApplicationBuildWorker:
             self._heartbeat(claim), name=f"application-build-{claim.build_id}-lease"
         )
 
-        async def progress(
-            phase: str, sandbox_ref: SandboxRef | None, _command_id: UUID | None
-        ) -> None:
+        async def progress(phase: str, sandbox_ref: SandboxRef | None) -> None:
             nonlocal ref
             if sandbox_ref is not None:
                 ref = sandbox_ref
@@ -193,18 +199,16 @@ class ApplicationBuildWorker:
         async def build() -> None:
             from application.preview import validate_preview_archive
 
-            source_data, offline = await self._load_artifact(claim)
+            source_data = await self._load_artifact(claim)
             preview_data = await prepare_development(
                 self.driver,
-                self._build_config(claim),
+                self.config,
                 application_id=claim.application_id,
                 workspace_id=claim.workspace_id,
                 token=token,
-                ref=None,
-                command_id=None,
                 source=source_data,
                 progress=progress,
-                offline=offline,
+                protected_files=tuple(claim.toolchain["protected_files"]),
                 version_id=claim.application_version_id,
                 sdk_version=claim.toolchain["runtime_sdk_version"],
                 sdk_hash=claim.toolchain["sdk_sha256"],
@@ -289,14 +293,6 @@ class ApplicationBuildWorker:
                         "销毁应用构建沙箱失败",
                         extra={"application_id": claim.application_id, "build_id": claim.build_id},
                     )
-
-    def _build_config(self, claim: BuildClaim) -> SandboxConfig:
-        from dataclasses import replace
-
-        return replace(
-            self.config,
-            spec=replace(self.config.spec, template_ref=claim.toolchain["template_ref"]),
-        )
 
     async def _heartbeat(self, claim: BuildClaim) -> None:
         while True:

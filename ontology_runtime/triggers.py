@@ -9,7 +9,6 @@ from uuid import UUID, uuid7
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database.tasks import defer_task
 from ontology_runtime.models import OntologyObjectInstanceRecord, OntologySentinelEventRecord
 
 EVALUATE_TOPIC = "ontology.evaluate"
@@ -17,7 +16,7 @@ MAX_CASCADE_DEPTH = 8
 
 
 class SentinelTrigger(BaseModel):
-    """NATS 只传评估范围。对象值和权限边界由执行时的当前发布决定。"""
+    """事务发件箱只保存评估范围。对象值和权限边界由执行时的当前发布决定。"""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -35,6 +34,8 @@ class SentinelTrigger(BaseModel):
     type_id: str | None = None
     sentinel_id: str | None = None
     enable_generation: int | None = None
+    # 定时任务以修订号区分动态哨兵和内置哨兵，升级前的扫描任务均为内置。
+    definition_revision: int | None = Field(default=None, ge=1)
     last_scanned_at: datetime | None = None
     chain_id: UUID = Field(default_factory=uuid7)
     cascade_depth: int = Field(default=0, ge=0, le=MAX_CASCADE_DEPTH)
@@ -50,15 +51,17 @@ class SentinelTrigger(BaseModel):
             UUID(self.sentinel_id)
         return self
 
-    def defer(self, db: AsyncSession) -> None:
+    def dedupe_key(self) -> str:
         # 多进程同时检测到同一轮到期时，沿用同一消息键；业务变更每次各有自己的 ID。
         if self.event_kind in {"object_change", "link_change"}:
             key = str(self.id)
         else:
             key = f"{self.event_kind}:{self.release_id}:{self.sentinel_id}:{self.enable_generation}"
+            if self.event_kind == "scheduled_scan" and self.definition_revision is not None:
+                key += f":dynamic:{self.definition_revision}"
             if self.last_scanned_at is not None:
                 key += f":{self.last_scanned_at.isoformat()}"
-        defer_task(db, EVALUATE_TOPIC, self.model_dump(mode="json"), f"{EVALUATE_TOPIC}:{key}")
+        return key
 
 
 @dataclass

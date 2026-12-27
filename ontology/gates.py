@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from ontology.sentinels import action_rule_error
 from ontology.snapshot import (
     display_name,
     is_hidden_mapping_key,
@@ -123,6 +124,16 @@ def mapping_dataset_ids(snapshot: Mapping[str, Any]) -> set[UUID]:
             if dataset_id is not None:
                 ids.add(dataset_id)
     return ids
+
+
+def action_rule_issues(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """草稿允许分步建模，在试跑和发布时检查动作是否可执行。"""
+    issues: list[dict[str, Any]] = []
+    for action in snapshot.get("actions") or []:
+        message = action_rule_error(action)
+        if message:
+            issues.append(_issue("action_rule_missing", "action", action, message, field="rules"))
+    return issues
 
 
 def structure_issues(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -88,7 +88,7 @@
           <div class="table"><table>
             <thead><tr><th>现有事实</th><th>SDK 设计影响</th></tr></thead>
             <tbody>
-              <tr><th>预览 iframe 设置 sandbox="allow-scripts"，预览响应也加 Content-Security-Policy: sandbox allow-scripts。</th><td>内容是 opaque origin，消息事件 origin 序列化为 null。不能用字符串 null 识别可信页面。</td></tr>
+              <tr><th>预览和发布页的 iframe 设置 sandbox="allow-scripts allow-forms"，响应 CSP 使用 sandbox allow-scripts allow-forms; form-action 'none'。</th><td>允许页面处理 submit 事件，禁止表单直接发送数据。内容仍是 opaque origin，消息事件 origin 序列化为 null。不能用字符串 null 识别可信页面。</td></tr>
               <tr><th>正式预览还没有 SDK 通信通道。原型工作台已使用 MessageChannel。</th><td>需要把握手、重载撤销、消息 schema 校验做成生产协议，不能直接复制原型的宽松握手。</td></tr>
               <tr><th>ApplicationDefinition 当前为 schema v1，包含 static、object_list、object_detail、related_objects 与 ontology action ID。</th><td>沿用已有绑定能力并演进定义版本，为 action 参数、UI commands 和分页边界增加可验证声明。</td></tr>
               <tr><th>现有模型把单一本体发布版放在应用和修订字段中，并允许模板构建没有修订。</th><td>目标模型删除应用级本体字段和无修订构建。每个修订拥有完整绑定集合，创建应用时原子创建修订 1 和它的构建。</td></tr>
@@ -109,7 +109,7 @@
 │                                                    MessageChannel       │
 └──────────────────────────────────────────────────────┬─────────────────┘
                                                        │
-                              sandbox allow-scripts    │ 专属 RPC 端口
+                  sandbox allow-scripts allow-forms    │ 专属 RPC 端口
 ┌──────────────────────────────────────────────────────▼─────────────────┐
 │ 应用 iframe                                                            │
 │ 用户页面代码  →  @agentos/application-runtime  →  MessagePort           │

@@ -15,7 +15,14 @@ from pydantic import ValidationError
 from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
+from harness.domain.prompts.exploration import (
+    EXPLORATION_LIMITS,
+    render_exploration,
+    render_exploration_material,
+)
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.exploration import EXPLORATION_KIND, EXPLORATION_TOOLS, TARGET_KIND, converter
@@ -44,12 +51,12 @@ from ontology.gates import structure_issues
 from ontology.models import OntologyVersionRecord
 from ontology.service import OntologyService, iso
 from ontology.snapshot import canonical_json, sha256_text
-from session.contexts import ContextKind, active_context, register_context_kind
+from session.contexts import CollaborationSource, ContextKind, active_context, register_context_kind
 from session.models import SessionContextRecord, SessionRecord
-from session.service import SessionService
+from session.service import SessionContextView, SessionService
 
 
-def _state(context: SessionContextRecord) -> ExplorationState:
+def _state(context: SessionContextRecord | SessionContextView) -> ExplorationState:
     try:
         return ExplorationState.model_validate(context.state or {})
     except ValidationError as exc:
@@ -120,7 +127,7 @@ async def _blocking_open(db: AsyncSession, context_id: UUID) -> int:
 
 
 async def _sync_question_counts(db: AsyncSession, context: SessionContextRecord) -> None:
-    """把账本里 open 的问题数写回 state，供系统提示与门禁摘要读取。"""
+    """把未决问题数量写回工作台状态，模型快照和质量门另查真实账本。"""
     counts = await _open_counts(db, context.id)
     state = _state(context)
     state.open_blocking = counts["blocking"]
@@ -305,15 +312,19 @@ async def session_detail(
     canvas = canvas_ops.normalize_canvas(state.canvas)
     records = await _questions(db, context.id)
     questions = [_question_item(item) for item in records]
-    readiness = gate_ops.evaluate_gates(canvas, [item.model_dump(mode="json") for item in questions])
-    # 目标被删除或已发布时仍能读历史画布，但明确标成只读，不让后续写入。
+    readiness = gate_ops.evaluate_gates(canvas, _gate_question_rows(records))
+    # 共享读取、已归档会话和已发布版本仍可查看历史画布。
     editable = False
-    try:
-        ontology = await OntologyService(db).get_ontology(workspace_id, ontology_id)
-        version = await OntologyService(db).get_version(ontology, state.version_id)
-        editable = version.node_kind == "draft" and version.lifecycle_status == "editing"
-    except AgentException:
-        editable = False
+    if session.user_id == user_id and session.lifecycle != "archived" and context.status == "active":
+        try:
+            await _resolve_target(db, context, user_id, workspace_id)
+        except AgentException as exc:
+            if exc.error_code not in {
+                "ontology_not_found", "version_not_found", "exploration_target_not_editable",
+            }:
+                raise
+        else:
+            editable = True
     return ExplorationSessionDetail(
         session_id=session.id,
         title=session.title,
@@ -359,38 +370,27 @@ async def activate_context(
     context_id: UUID,
 ) -> ExplorationSessionDetail:
     """切换会话的 active 上下文；旧的挂起保留画布与未决问题。"""
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = (await db.scalars(
-        select(SessionContextRecord).where(
-            SessionContextRecord.id == context_id,
-            SessionContextRecord.session_id == session_id,
-            SessionContextRecord.is_deleted.is_(False),
-        )
-    )).first()
-    if context is None:
+
+    async def validate_target(context: SessionContextRecord) -> None:
+        if (
+            context.kind != EXPLORATION_KIND
+            or context.target_kind != TARGET_KIND
+            or _state(context).ontology_id != ontology_id
+        ):
+            raise ontology_error(
+                "exploration_context_not_found",
+                "该上下文不属于这个本体",
+                {"context_id": context_id},
+            )
+        await require_kind().resolve_target(db, context, user_id, workspace_id)
+
+    activated = await SessionService(db).activate_context(
+        session_id, user_id, workspace_id, context_id, validate_target=validate_target
+    )
+    if not activated:
         raise ontology_error(
             "exploration_context_not_found", details={"context_id": context_id}
         )
-    state = _state(context)
-    if state.ontology_id != ontology_id:
-        raise ontology_error(
-            "exploration_context_not_found",
-            "该上下文不属于这个本体",
-            {"context_id": context_id},
-        )
-    kind = require_kind()
-    await kind.resolve_target(db, context, user_id, workspace_id)
-    for item in await db.scalars(
-        select(SessionContextRecord).where(
-            SessionContextRecord.session_id == session_id,
-            SessionContextRecord.status == "active",
-            SessionContextRecord.id != context_id,
-            SessionContextRecord.is_deleted.is_(False),
-        )
-    ):
-        item.status = "suspended"
-    context.status = "active"
-    await db.flush()
     return await session_detail(db, workspace_id, user_id, ontology_id, session_id)
 
 
@@ -403,13 +403,11 @@ async def resolve_question(
     question_id: UUID,
     answer: str,
 ) -> QuestionItem:
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _latest_context(db, session_id)
-    if context is None or _state(context).ontology_id != ontology_id:
-        raise ontology_error(
-            "exploration_context_not_found", details={"session_id": session_id}
-        )
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
     await db.refresh(context, with_for_update={"key_share": True})
+    await _resolve_target(db, context, user_id, workspace_id)
     record = (await db.scalars(
         select(OntologyExplorationQuestionRecord).where(
             OntologyExplorationQuestionRecord.id == question_id,
@@ -811,18 +809,20 @@ def _document_item(
     )
 
 
-async def _open_question_rows(
-    db: AsyncSession, context_id: UUID
+def _gate_question_rows(
+    records: Sequence[OntologyExplorationQuestionRecord],
 ) -> list[dict[str, Any]]:
+    """门禁同时核对未决问题和已回答的业务约束，不依赖未决计数。"""
     return [
         {
             "id": str(record.id),
             "kind": record.kind,
             "question": record.question,
             "status": record.status,
+            "target": record.target,
+            "answer": record.answer,
         }
-        for record in await _questions(db, context_id)
-        if record.status == "open"
+        for record in records
     ]
 
 
@@ -838,7 +838,7 @@ async def generate_document(
     state = _state(context)
     canvas = canvas_ops.normalize_canvas(state.canvas)
     records = await _questions(db, context.id)
-    readiness = gate_ops.evaluate_gates(canvas, await _open_question_rows(db, context.id))
+    readiness = gate_ops.evaluate_gates(canvas, _gate_question_rows(records))
     if not readiness["ready"] and not force:
         failed = [
             {
@@ -944,8 +944,16 @@ async def _document_context(
     db: AsyncSession, workspace_id: UUID, user_id: UUID, ontology_id: UUID, session_id: UUID
 ) -> SessionContextRecord:
     await SessionService(db).require_read_access(session_id, user_id, workspace_id)
-    context = await _latest_context(db, session_id)
-    if context is None or context.kind != EXPLORATION_KIND:
+    return await _session_exploration_context(db, ontology_id, session_id)
+
+
+async def _session_exploration_context(
+    db: AsyncSession, ontology_id: UUID, session_id: UUID, *, active_only: bool = False
+) -> SessionContextRecord:
+    context = (
+        await active_context(db, session_id) if active_only else await _latest_context(db, session_id)
+    )
+    if context is None or context.kind != EXPLORATION_KIND or context.target_kind != TARGET_KIND:
         raise ontology_error(
             "exploration_context_not_found", details={"session_id": session_id}
         )
@@ -958,6 +966,15 @@ async def _document_context(
     return context
 
 
+async def _writable_exploration_context(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, ontology_id: UUID, session_id: UUID
+) -> SessionContextRecord:
+    session = await SessionService(db).require_write_access(session_id, user_id, workspace_id)
+    if session.lifecycle == "archived":
+        raise AgentException.message("会话已归档", status_code=409, error_code="session_archived")
+    return await _session_exploration_context(db, ontology_id, session_id, active_only=True)
+
+
 async def generate_session_document(
     db: AsyncSession,
     workspace_id: UUID,
@@ -967,8 +984,10 @@ async def generate_session_document(
     title: str | None = None,
     force: bool = False,
 ) -> ExplorationDocumentItem:
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _document_context(db, workspace_id, user_id, ontology_id, session_id)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
+    await _resolve_target(db, context, user_id, workspace_id)
     return await generate_document(db, context, user_id, title, force)
 
 
@@ -1084,9 +1103,8 @@ async def generate_draft(
     state = _state(context)
     canvas = canvas_ops.normalize_canvas(state.canvas)
     doc = await _require_current_document(db, context.id, document_id)
-    readiness = gate_ops.evaluate_gates(
-        canvas, await _open_question_rows(db, context.id)
-    )
+    records = await _questions(db, context.id)
+    readiness = gate_ops.evaluate_gates(canvas, _gate_question_rows(records))
     if not readiness["ready"]:
         raise ontology_error(
             "exploration_gates_blocked",
@@ -1252,7 +1270,8 @@ async def apply_draft(
             {"draft_id": draft_id, "document_id": doc.id},
         )
     # 二次门禁：防止中间状态蒙混
-    readiness = gate_ops.evaluate_gates(canvas, await _open_question_rows(db, context.id))
+    records = await _questions(db, context.id)
+    readiness = gate_ops.evaluate_gates(canvas, _gate_question_rows(records))
     if not readiness["ready"]:
         raise ontology_error(
             "exploration_gates_blocked",
@@ -1322,8 +1341,9 @@ async def generate_session_draft(
     session_id: UUID,
     document_id: UUID | None = None,
 ) -> "ExplorationDraftItem":
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
     return await generate_draft(db, context, user_id, document_id, workspace_id=workspace_id)
 
 
@@ -1359,8 +1379,9 @@ async def apply_session_draft(
     draft_id: UUID,
     selected_ids: list[str] | None = None,
 ) -> "ExplorationDraftItem":
-    await SessionService(db).require_write_access(session_id, user_id, workspace_id)
-    context = await _draft_context(db, workspace_id, user_id, ontology_id, session_id)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, ontology_id, session_id
+    )
     return await apply_draft(db, context, user_id, workspace_id, draft_id, selected_ids)
 
 
@@ -1369,7 +1390,7 @@ async def apply_session_draft(
 
 async def _resolve_target(
     db: AsyncSession,
-    context: SessionContextRecord,
+    context: SessionContextRecord | SessionContextView,
     _user_id: UUID,
     workspace_id: UUID,
 ) -> OntologyVersionRecord:
@@ -1379,6 +1400,46 @@ async def _resolve_target(
     version = await service.get_version(ontology, context.target_id or state.version_id)
     _require_editable(version)
     return version
+
+
+async def _authorized_canvas(
+    db: AsyncSession,
+    context: SessionContextView,
+    user_id: UUID,
+    workspace_id: UUID,
+) -> ExplorationState:
+    """按当前权限和编辑中版本读取材料，主代理与协作成员使用相同的目标校验。"""
+    await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_READ)
+    version = await _resolve_target(db, context, user_id, workspace_id)
+    state = _state(context)
+    if context.target_kind != TARGET_KIND or version.id != state.version_id:
+        raise AgentException.message("本轮业务画布目标版本已变化", status_code=409)
+    state.canvas = canvas_ops.normalize_canvas(state.canvas)
+    state.canvas_version = state.canvas["revision"]
+    state.version_number = version.version_number
+    return state
+
+
+async def _collaboration_source(
+    db: AsyncSession,
+    context: SessionContextView,
+    turn_id: UUID,
+    user_id: UUID,
+    workspace_id: UUID,
+) -> CollaborationSource:
+    """完整的草稿数据和文档不分发给成员。"""
+    state = await _authorized_canvas(db, context, user_id, workspace_id)
+    details = {
+        "ontology_id": state.ontology_id,
+        "ontology_name": state.ontology_name,
+        "version_id": state.version_id,
+        "version_number": state.version_number,
+        "canvas_version": state.canvas_version,
+        "open_blocking": state.open_blocking,
+        "open_advisory": state.open_advisory,
+        "canvas": state.canvas,
+    }
+    return CollaborationSource("本体配置画布", details)
 
 
 async def _can_write(
@@ -1394,52 +1455,53 @@ async def _can_write(
         return False
 
 
-def _prompt(state: Mapping[str, Any]) -> str:
-    try:
-        canvas = canvas_ops.normalize_canvas(state.get("canvas") or {})
-    except AgentException:
-        canvas = canvas_ops.empty_canvas()
-    counts = canvas_ops.canvas_counts(canvas)
-    open_blocking = int(state.get("open_blocking") or 0)
-    open_advisory = int(state.get("open_advisory") or 0)
-    open_questions = [
-        {
-            "id": None,
-            "kind": "blocking",
-            "question": "账本里未解决的阻塞问题",
-            "status": "open",
-        }
-    ] * open_blocking + [
-        {
-            "id": None,
-            "kind": "advisory",
-            "question": "账本里未解决的建议问题",
-            "status": "open",
-        }
-    ] * open_advisory
-    readiness = gate_ops.evaluate_gates(canvas, open_questions)
-    lines = [
-        "## 业务澄清工作台",
-        f"当前目标：{state.get('ontology_name') or '未命名本体'} · "
-        f"{state.get('version_number') or '草稿'}。",
-        "画布："
-        f"对象 {counts['objects']}、主体 {counts['actors']}、行为 {counts['behaviors']}、"
-        f"事件 {counts['events']}、规则 {counts['rules']}、场景 {counts['scenarios']}、"
-        f"流程 {counts['processes']}。",
-        gate_ops.prompt_summary(readiness),
-        "画布是唯一权威：先用 get_canvas_elements 读取，再用 upsert_elements / "
-        "remove_elements 增量写入，写入带 expected_canvas_version。",
-        "先问清楚业务再建结构。必须停下来让用户选择时用 AskUserQuestion；"
-        "可以先假设但需要跨回合追踪的问题用 raise_questions 登记，用户回答后 resolve_questions。",
-        "场景与流程保留在业务画布和需求文档中。",
-        "质量门全部通过后调用 generate_document 生成需求文档；用户明确要求带缺陷先出文档时才用 force。",
-        "需求文档确认后调用 generate_draft 生成草稿；先向用户说明草稿的新增、跳过、警告和冲突，"
-        "取得用户明确确认并通过工具审批后，才用 apply_draft(confirm=true) 应用到本体模型。"
-        "应用后仍需试跑或发布才会运行生效。",
-    ]
-    if state.get("open_blocking"):
-        lines.append(f"账本还有 {state['open_blocking']} 个未解决的阻塞问题，先销账。")
-    return "\n".join(lines)
+async def question_ledger(
+    db: AsyncSession, context_id: UUID, canvas: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """一次读取同时生成门禁和问题列表，优先展示阻塞项，再列建议和已处理记录。"""
+    records = await _questions(db, context_id)
+    rows = _gate_question_rows(records)
+    readiness = gate_ops.evaluate_gates(canvas, rows)
+    gaps: dict[str, str] = {}
+    for gate in readiness["gates"]:
+        if gate["key"] == "questions":
+            for issue in gate["blocking"]:
+                if issue["code"] == "exploration_question_answer_unapplied":
+                    gaps[issue["id"]] = issue["message"]
+    for row, record in zip(rows, records, strict=True):
+        row["options"] = list(record.options or [])
+        row["suggestion"] = record.suggestion
+        if row["id"] in gaps:
+            row["gate_issue"] = gaps[row["id"]]
+    rows.sort(key=lambda row: (
+        row["status"] != "open" and "gate_issue" not in row,
+        row["kind"] != "blocking",
+        row["status"] != "open",
+    ))
+    return readiness, rows
+
+
+async def _prompt_material(
+    db: AsyncSession, context: SessionContextView, user_id: UUID, workspace_id: UUID,
+) -> str:
+    """账本和版本随请求更新，绕开历史摘要和缓存的未决计数。"""
+    state = await _authorized_canvas(db, context, user_id, workspace_id)
+    readiness, rows = await question_ledger(db, context.id, state.canvas)
+    pending = [row for row in rows if row["status"] == "open" or "gate_issue" in row]
+    summary = {
+        "ontology_name": state.ontology_name[:200],
+        "version_id": state.version_id,
+        "version_number": state.version_number,
+        "canvas_version": state.canvas_version,
+        "counts": canvas_ops.canvas_counts(state.canvas),
+        "ready": readiness["ready"],
+        "blocking_count": readiness["blocking_count"],
+        "current_gate": readiness["current_gate"],
+        "gate_summary": gate_ops.prompt_summary(readiness)[:1200],
+        "open_count": sum(row["status"] == "open" for row in pending),
+        "unapplied_count": sum("gate_issue" in row for row in pending),
+    }
+    return render_exploration_material(summary, pending)
 
 
 _EXPLORATION_CONTEXT_KIND = ContextKind(
@@ -1447,9 +1509,13 @@ _EXPLORATION_CONTEXT_KIND = ContextKind(
     target_kind=TARGET_KIND,
     state_model=ExplorationState,
     tool_pack=EXPLORATION_TOOLS,
-    prompt_fragment=_prompt,
+    builtin_skills=("ontology-modeling",),
+    prompt_fragment=render_exploration,
+    prompt_limits=EXPLORATION_LIMITS,
+    prompt_material=_prompt_material,
     resolve_target=_resolve_target,
     can_write=_can_write,
+    collaboration_source=_collaboration_source,
 )
 register_context_kind(_EXPLORATION_CONTEXT_KIND)
 

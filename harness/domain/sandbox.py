@@ -12,10 +12,12 @@ from enum import StrEnum
 from pathlib import Path
 from uuid import UUID
 
-from harness.domain.tool import ShellAccess
+from harness.domain.prompts.sandbox import BACKGROUND_COMMAND_HEADER, background_guidance
+from harness.domain.tool import ShellAccess, ToolContext
 
 # 沙箱内的约定路径：cube 模板按这几个路径建目录（deploy/cube-template）；host 驱动按自己的布局换算。
 WORKSPACE_ROOT = "/workspace"
+SANDBOX_VOLUME_ROOT = "/mnt/agentos"
 # TMP_WRITABLE 档位的可写临时目录建在它下面（SubAgentSpec.shell_tmp_root）。
 SANDBOX_TMP_ROOT = Path("/tmp")
 
@@ -60,6 +62,8 @@ class SandboxSpec:
     idle_pause_seconds: int
     egress: EgressPolicy
     labels: tuple[tuple[str, str], ...] = ()
+    # 持久卷由服务端分配，仅在指定的沙箱中挂载。
+    volume_id: str | None = None
 
     def fingerprint(self) -> str:
         """模板与出口策略的 sha256，存 sandboxes.spec_hash；labels 不参与（每台都不同）。"""
@@ -74,12 +78,7 @@ class SandboxSpec:
         """叠加标签后的规格；同名标签以新值为准。"""
         merged = dict(self.labels)
         merged.update(labels)
-        return SandboxSpec(
-            template_ref=self.template_ref,
-            idle_pause_seconds=self.idle_pause_seconds,
-            egress=self.egress,
-            labels=tuple(sorted(merged.items())),
-        )
+        return replace(self, labels=tuple(sorted(merged.items())))
 
     def label_map(self) -> dict[str, str]:
         return dict(self.labels)
@@ -297,23 +296,32 @@ def render_output(view: CommandView) -> str:
     return "\n".join(parts)
 
 
-def render_backgrounded(view: CommandView) -> str:
-    """转后台的命令给模型的说明。"""
+def render_backgrounded(view: CommandView, ctx: ToolContext | None = None) -> str:
+    """按命令登记时相同的规则说明通知去向。恢复时缺少工具名单就不推荐具体工具。"""
+    caller_key = None
+    recipient = None
+    tools = frozenset()
+    if ctx is not None:
+        caller_key = ctx.call.caller_key if ctx.call is not None else None
+        recipient = notice_recipient(caller_key, ctx.profile)
+        tools = ctx.allowed_tool_names or frozenset()
+        if ctx.round_tool_names is not None:
+            tools = tools.intersection(ctx.round_tool_names)
     lines = [] if view.notice is None else [view.notice]
     lines += [
-        f"[已转后台] 命令 ID: {view.command_id}",
-        "命令仍在运行,完成后会通知你。可用 BashOutput 查看输出,用 BashStop 停止。",
+        BACKGROUND_COMMAND_HEADER.format(command_id=view.command_id),
+        background_guidance(recipient, caller_key, tools),
     ]
     if view.stdout or view.stderr:
         lines.append(render_output(replace(view, notice=None)))
     return "\n".join(lines)
 
 
-def render_command(view: CommandView) -> str:
+def render_command(view: CommandView, ctx: ToolContext | None = None) -> str:
     """Bash 的结果：已结束给输出，仍在运行给后台说明。"""
     if view.state.terminal:
         return render_output(view)
-    return render_backgrounded(view)
+    return render_backgrounded(view, ctx)
 
 
 def render_notice(view: CommandView) -> str:

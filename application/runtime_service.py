@@ -15,7 +15,7 @@ from application.definition import (
     compatible_definition,
 )
 from application.repository import ApplicationRepository
-from application.runtime_versions import SUPPORTED_RUNTIME_SDK_VERSIONS
+from application.runtime_versions import RUNTIME_SDK_VERSIONS
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
@@ -143,6 +143,8 @@ class ApplicationRuntimeService:
             raise AgentException.message(
                 "发言时的应用版本或构建已变化，请刷新页面", status_code=409
             )
+        if page.preview_element is not None and access.mode != "development":
+            raise AgentException.message("仅应用开发会话可附加预览元素", status_code=403)
         allowed = {
             (ontology.ontology_id, obj.object_type_id)
             for ontology in access.capabilities.ontologies
@@ -215,7 +217,7 @@ class ApplicationRuntimeService:
         ):
             raise _expired()
         template = await self.repo.get_template(build.template_release_id)
-        if not template or template.runtime_sdk_version not in SUPPORTED_RUNTIME_SDK_VERSIONS:
+        if not template or template.runtime_sdk_version not in RUNTIME_SDK_VERSIONS:
             raise AgentException.message(
                 "应用运行 SDK 版本不可用",
                 status_code=409,
@@ -292,7 +294,7 @@ class ApplicationRuntimeService:
             edit_sequence=build.edit_sequence,
             build_id=build.id,
             mode=mode,
-            sdk_version=template.runtime_sdk_version,
+            sdk_version=RUNTIME_SDK_VERSIONS[template.runtime_sdk_version],
             ontologies=tuple(bindings),
             definition=definition,
             capabilities=capabilities,

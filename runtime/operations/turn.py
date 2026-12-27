@@ -16,6 +16,7 @@ from interaction.service import InteractionService
 from plan.service import PlanService
 from runtime.operations.calls import RunCall
 from session.service import RoundInputs, SessionService, TurnContext, TurnStart
+from skill.actions import load_builtin_skills
 from skill.service import SkillService
 from task.service import TaskService
 from tools.service import ToolService
@@ -99,9 +100,15 @@ async def read_task_snapshot(db: AsyncSession, session_id: UUID, reason: str) ->
     return await TaskService(db).snapshot_event(session_id, reason)
 
 
-async def read_skill_catalog(db: AsyncSession, workspace_id: UUID, skill_ids: tuple[UUID, ...] | None) -> str:
+async def read_skill_catalog(
+    db: AsyncSession,
+    workspace_id: UUID,
+    skill_ids: tuple[UUID, ...] | None,
+    builtin_skill_names: tuple[str, ...] = (),
+) -> str:
     ids = list(skill_ids) if skill_ids is not None else None
-    return await SkillService(db).get_catalog(workspace_id, ids)
+    service = SkillService(db, builtin_skills=load_builtin_skills(builtin_skill_names))
+    return await service.get_catalog(workspace_id, ids)
 
 
 async def read_active_plan(db: AsyncSession, session_id: UUID) -> str | None:
@@ -153,6 +160,7 @@ async def append_turn_message(
     provider: str | None,
     model: str | None,
     stream_offset: int | None = None,
+    context_window: dict[str, Any] | None = None,
 ) -> UUID:
     """本回合的一步（assistant 消息、Stop hook 要求续跑的 user 消息），同一次写推进阶段，返回消息 ID。"""
     return await SessionService(db).append_turn_message(
@@ -164,6 +172,7 @@ async def append_turn_message(
         provider=provider,
         model=model,
         stream_offset=stream_offset,
+        context_window=context_window,
     )
 
 
@@ -176,9 +185,10 @@ async def save_turn_snapshot(
     through_message_id: UUID,
 ) -> bool:
     """压缩快照的条件写回（§12）：会话最新快照仍是读上下文时的基线才写，返回是否写入。"""
-    return await SessionService(db).save_compact_snapshot_if_current(
+    snapshot_id = await SessionService(db).save_compact_snapshot_if_current(
         session_id, base_snapshot_id, messages, summary, through_message_id
     )
+    return snapshot_id is not None
 
 
 async def suspend_turn(db: AsyncSession, request: SuspendRequest) -> SuspendedInteraction:

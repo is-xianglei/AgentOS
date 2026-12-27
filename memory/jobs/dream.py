@@ -23,7 +23,8 @@ from memory.models import (
 )
 from memory.repository import MemoryDreamEntry, MemoryRepository
 from memory.schemas import MemoryDreamRollbackResponse, MemoryReference
-from memory.service import MEMORY_BODY_MAX_BYTES
+from memory.scope import UNASSIGNED_SCOPE, MemoryScope
+from memory.service import MEMORY_BODY_MAX_BYTES, MemoryService
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,20 @@ class MemoryDreamResult(BaseModel):
             raise ValueError("Dream操作数量超过配置上限")
         return self
 
+    @property
+    def referenced_item_ids(self) -> set[UUID]:
+        """模型输出校验和落库加锁都要覆盖所有来源以及 supersede 的替代目标。"""
+        required: set[UUID] = set()
+        for operation in self.operations:
+            if isinstance(operation, DreamMergeOperation):
+                required.update(operation.source_ids)
+            elif isinstance(operation, DreamSupersedeOperation):
+                required.add(operation.item_id)
+                required.add(operation.by_item_id)
+            else:
+                required.add(operation.item_id)
+        return required
+
 
 @dataclass(frozen=True)
 class PreparedDream:
@@ -157,7 +172,7 @@ class PreparedDream:
 
 @dataclass(frozen=True)
 class DreamSource:
-    """Dream 输入的数据部分：已校验 Lease 的 Job、目标 Space 与全部 active 条目（同一事务内已加载的实体）。"""
+    """同一事务内读取的已校验租约任务、目标空间与有明确范围的活跃条目。"""
 
     job: MemoryJobRecord
     space: MemorySpaceRecord
@@ -248,7 +263,7 @@ class MemoryDreamService:
         self.memory_repo = MemoryRepository(db)
 
     async def load_source(self, job_id: UUID, worker_id: str, *, lock: bool = True) -> DreamSource:
-        """校验 Lease，读取目标 Space 与全部 active 条目；输入超限时整体失败。
+        """校验 Lease，读取目标 Space 与允许整理的条目，输入超限时整体失败。
 
         lock 为 False 时只读校验 Lease（只读事务里不能加锁），用于解析模型端点之前的预检；冻结快照时加锁重读。
         """
@@ -272,14 +287,8 @@ class MemoryDreamService:
                 space.id,
             )
         )
-        # Dream 要看到全部 active Memory 才能做整理，输入超限时整体失败而不是截断。
-        payload = self.prompt_payload(entries)
-        if len(json.dumps(payload, ensure_ascii=False)) > settings.memory_dream_max_input_chars:
-            raise MemoryDreamFailure(
-                "dream_input_too_large",
-                "Dream输入超过配置上限，不能静默遗漏active Memory",
-                retryable=False,
-            )
+        # 预检和实际发送均按范围拆分，所有请求共用一次任务的输入上限。
+        self.scoped_prompts(entries)
         return DreamSource(job, space, entries)
 
     async def model_ref(self, job_id: UUID, worker_id: str) -> DreamModelRef:
@@ -355,8 +364,17 @@ class MemoryDreamService:
                 retryable=True,
             )
 
-        # 按 ID 升序锁定所有被引用的 Item；查不全说明引用了非 active 或他人的 Memory。
-        required_ids = self._required_item_ids(result.operations)
+        # 旧快照或异常输出不能让未归属条目进入整理，锁定时再次核对实际范围。
+        required_ids = result.referenced_item_ids
+        entries_by_id = {
+            entry.item_id: entry for entry in prepared.entries if entry.scope != UNASSIGNED_SCOPE
+        }
+        if not required_ids.issubset(entries_by_id):
+            raise MemoryDreamFailure(
+                "operation_scope_invalid",
+                "Dream操作引用了整理范围之外的记忆",
+                retryable=False,
+            )
         locked_items = await self.memory_repo.get_active_items_by_ids_for_update(
             prepared.workspace_id,
             prepared.user_id,
@@ -371,7 +389,6 @@ class MemoryDreamService:
                 retryable=False,
             )
 
-        entries_by_id = {entry.item_id: entry for entry in prepared.entries}
         self._validate_complete_operation_set(result.operations, entries_by_id, items_by_id)
         audit_changes: list[_DreamAuditChange] = []
         for operation in result.operations:
@@ -422,6 +439,9 @@ class MemoryDreamService:
                     audit_changes=audit_changes,
                 )
 
+        # 同批归档或合并可以腾出空间，整批完成后才校验，超限由调用方回滚整个事务。
+        if audit_changes:
+            await self._validate_catalog_budget(space)
         catalog_version = await self.memory_repo.finalize_dream(
             prepared.workspace_id,
             prepared.user_id,
@@ -572,6 +592,7 @@ class MemoryDreamService:
                 }
             )
 
+        await self._validate_catalog_budget(space)
         catalog_version = await self.memory_repo.increment_catalog_version(
             workspace_id,
             user_id,
@@ -625,12 +646,21 @@ class MemoryDreamService:
                     "Dream回滚版本冲突，请刷新后重试",
                     status_code=409,
                 ) from exc
-            if exc.code in ("dream_not_rollbackable", "dream_already_rolled_back"):
+            if exc.code in ("dream_not_rollbackable", "dream_already_rolled_back", "catalog_full"):
                 raise AgentException.message(str(exc), status_code=409) from exc
             if exc.code == "space_scope_invalid":
                 raise AgentException.message("无权限回滚该 Dream", status_code=403) from exc
             # 其余失败码只记服务端日志，对外统一返回通用错误。
             raise AgentException.message("Dream回滚失败", status_code=422) from exc
+
+    async def _validate_catalog_budget(self, space: MemorySpaceRecord) -> None:
+        catalog = await MemoryService(self.db).read_full_catalog(space.workspace_id, space.user_id)
+        if catalog.over_budget:
+            raise MemoryDreamFailure(
+                "catalog_full",
+                "操作后的记忆目录超过条数或字节上限",
+                retryable=False,
+            )
 
     @staticmethod
     def _validate_catalog_cas(
@@ -654,22 +684,11 @@ class MemoryDreamService:
     @staticmethod
     def _entry_versions(
         entries: tuple[MemoryDreamEntry, ...],
-    ) -> tuple[tuple[UUID, UUID, int], ...]:
-        return tuple((entry.item_id, entry.revision_id, entry.version) for entry in entries)
-
-    @staticmethod
-    def _required_item_ids(operations: list[DreamOperation]) -> set[UUID]:
-        """收集操作集引用到的全部 Item ID，supersede 的替代目标也要锁定。"""
-        required: set[UUID] = set()
-        for operation in operations:
-            if isinstance(operation, DreamMergeOperation):
-                required.update(operation.source_ids)
-            elif isinstance(operation, DreamSupersedeOperation):
-                required.add(operation.item_id)
-                required.add(operation.by_item_id)
-            else:
-                required.add(operation.item_id)
-        return required
+    ) -> tuple[tuple[UUID, UUID, int, MemoryScope], ...]:
+        return tuple(
+            (entry.item_id, entry.revision_id, entry.version, entry.scope)
+            for entry in entries
+        )
 
     @classmethod
     def _validate_complete_operation_set(
@@ -683,13 +702,19 @@ class MemoryDreamService:
         mutated_ids: list[UUID] = []
         # supersede 指向的替代 Item，它们在同一操作集里不能再被修改
         supersede_targets: set[UUID] = set()
-        key_owners = {entry.memory_key: entry.item_id for entry in entries_by_id.values()}
+        active_keys = {(entry.scope, entry.memory_key) for entry in entries_by_id.values()}
 
         for operation in operations:
             if isinstance(operation, DreamMergeOperation):
                 source_entries = [entries_by_id[item_id] for item_id in operation.source_ids]
                 survivor = source_entries[0]
-                cls._validate_stable_key(operation.target.memory_key, survivor, key_owners)
+                if any(entry.scope != survivor.scope for entry in source_entries):
+                    raise MemoryDreamFailure(
+                        "operation_scope_invalid",
+                        "Dream不能合并不同范围的记忆",
+                        retryable=False,
+                    )
+                cls._validate_stable_key(operation.target.memory_key, survivor, active_keys)
                 source_types = {entry.memory_type for entry in source_entries}
                 if operation.target.type not in source_types:
                     raise MemoryDreamFailure(
@@ -717,14 +742,21 @@ class MemoryDreamService:
                         "update预期版本与Dream快照不一致",
                         retryable=False,
                     )
-                cls._validate_stable_key(operation.target.memory_key, entry, key_owners)
-                if entry.memory_type == "user" and operation.target.type != "user":
+                cls._validate_stable_key(operation.target.memory_key, entry, active_keys)
+                if (entry.memory_type == "user") != (operation.target.type == "user"):
                     raise MemoryDreamFailure(
                         "user_memory_protected",
-                        "Dream不能把user Memory改为其他类型",
+                        "Dream不能在用户记忆与其他类型之间转换",
                         retryable=False,
                     )
             elif isinstance(operation, DreamSupersedeOperation):
+                replacement = entries_by_id[operation.by_item_id]
+                if entry.scope != replacement.scope:
+                    raise MemoryDreamFailure(
+                        "operation_scope_invalid",
+                        "Dream不能用不同范围的记忆替代原记忆",
+                        retryable=False,
+                    )
                 if entry.memory_type == "user":
                     raise MemoryDreamFailure(
                         "user_memory_protected",
@@ -757,7 +789,11 @@ class MemoryDreamService:
         # 加锁后的 Item 必须仍与快照一致；不一致说明模型调用期间被并发修改，可重试。
         for item_id, item in items_by_id.items():
             entry = entries_by_id[item_id]
-            if item.status != "active" or item.version != entry.version:
+            if (
+                item.status != "active"
+                or item.version != entry.version
+                or MemoryScope(item.scope_kind, item.scope_id) != entry.scope
+            ):
                 raise MemoryDreamFailure(
                     "item_version_mismatch",
                     "锁定Item与Dream快照版本不一致",
@@ -768,13 +804,12 @@ class MemoryDreamService:
     def _validate_stable_key(
         proposed_key: str,
         entry: MemoryDreamEntry,
-        key_owners: dict[str, UUID],
+        active_keys: set[tuple[MemoryScope, str]],
     ) -> None:
         """memory_key 不允许改动；占用了别人的 key 时报冲突，否则报不可修改。"""
         if proposed_key == entry.memory_key:
             return
-        owner_id = key_owners.get(proposed_key)
-        if owner_id is not None and owner_id != entry.item_id:
+        if (entry.scope, proposed_key) in active_keys:
             raise MemoryDreamFailure(
                 "memory_key_conflict",
                 "Dream目标memory_key已被其他active Memory占用",
@@ -969,9 +1004,35 @@ class MemoryDreamService:
             after_superseded_by_id=item.superseded_by_id,
         )
 
+    @classmethod
+    def scoped_prompts(
+        cls, entries: tuple[MemoryDreamEntry, ...],
+    ) -> tuple[tuple[frozenset[UUID], str], ...]:
+        """每个范围独立生成模型输入和允许引用的 ID，优先整理有更多合并机会的范围。"""
+        groups: dict[MemoryScope, list[MemoryDreamEntry]] = {}
+        for entry in entries:
+            if entry.scope == UNASSIGNED_SCOPE:
+                continue
+            groups.setdefault(entry.scope, []).append(entry)
+
+        prompts: list[tuple[frozenset[UUID], str]] = []
+        remaining = settings.memory_dream_max_input_chars
+        for group in sorted(groups.values(), key=len, reverse=True):
+            prompt = json.dumps(cls._prompt_payload(group), ensure_ascii=False)
+            remaining -= len(prompt)
+            if remaining < 0:
+                raise MemoryDreamFailure(
+                    "dream_input_too_large",
+                    "Dream输入超过配置上限，不能静默遗漏active Memory",
+                    retryable=False,
+                )
+            allowed_ids = frozenset(entry.item_id for entry in group)
+            prompts.append((allowed_ids, prompt))
+        return tuple(prompts)
+
     @staticmethod
-    def prompt_payload(entries: tuple[MemoryDreamEntry, ...]) -> dict[str, Any]:
-        """发给 Dream 模型的输入，同时用于 Prepare 阶段的输入大小检查。"""
+    def _prompt_payload(entries: list[MemoryDreamEntry]) -> dict[str, Any]:
+        """生成单个范围内的整理材料。"""
         active_memories: list[dict[str, Any]] = []
         for entry in entries:
             last_used_at = None

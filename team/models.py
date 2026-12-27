@@ -12,9 +12,11 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
     text,
 )
+from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.runs import RUN_END_REASONS, RUN_PHASES
@@ -68,6 +70,13 @@ class TeamMemberRecord(Base):
             "agent_id IS NULL OR agent_type IS NULL",
             name="ck_team_members_agent_source",
         ),
+        Index(
+            "uq_team_members_turn_name",
+            "scope_turn_id",
+            "name",
+            unique=True,
+            postgresql_where=text("scope_turn_id IS NOT NULL AND is_deleted = false"),
+        ),
         {"schema": "runtime", "comment": "会话团队成员"},
     )
 
@@ -82,6 +91,11 @@ class TeamMemberRecord(Base):
         nullable=True,
         index=True,
         comment="所属团队ID（关联 teams.id 主键）",
+    )
+    # 成员持锁收发时不能反向锁定父回合。协作标识均为逻辑引用，由服务按当前运行校验。
+    scope_turn_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="临时成员所属回合ID（关联 session_turns.id 主键），常驻成员为空",
     )
     name: Mapped[str] = mapped_column(String(120), index=True, comment="成员名称")
     role: Mapped[str] = mapped_column(String(120), comment="成员角色")
@@ -122,6 +136,12 @@ class TeamMessageRecord(Base):
             "sequence",
             postgresql_where=text("read_at IS NULL"),
         ),
+        Index(
+            "ix_team_messages_turn_sequence",
+            "turn_id",
+            "sequence",
+            postgresql_where=text("turn_id IS NOT NULL"),
+        ),
         {"schema": "runtime", "comment": "会话团队消息"},
     )
 
@@ -132,6 +152,31 @@ class TeamMessageRecord(Base):
         index=True,
         comment="所属会话ID（关联 sessions.id 主键）",
     )
+    turn_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="协作回合ID（关联 session_turns.id 主键），普通邮箱为空",
+    )
+    assignment_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="本轮分工ID，对应 session_turns.collaboration.members[].assignment_id",
+    )
+    sender_member_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="发送成员ID（关联 team_members.id 主键），负责人或历史邮件为空",
+    )
+    recipient_member_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="接收成员ID（关联 team_members.id 主键），负责人或历史邮件为空",
+    )
+    activation_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="收件激活ID（关联 team_activations.id 主键），发给负责人时为发件激活ID",
+    )
+    private_payload: Mapped[dict[str, Any] | None] = mapped_column(
+        MutableDict.as_mutable(json_type(none_as_null=True)),
+        nullable=True,
+        comment="内部任务上下文或交付全文，content[].artifact_id 关联 artifacts.id 主键",
+    )
     sender: Mapped[str] = mapped_column(String(120), index=True, comment="发送方")
     recipient: Mapped[str] = mapped_column(String(120), index=True, comment="接收方")
     message_type: Mapped[str] = mapped_column(
@@ -139,7 +184,7 @@ class TeamMessageRecord(Base):
         default="message",
         comment=(
             "消息类型: message / broadcast / shutdown_request / shutdown_response / "
-            "plan_approval_response / idle_notification"
+            "plan_approval_response / idle_notification / assignment / assignment_failed"
         ),
     )
     content: Mapped[str] = mapped_column(Text, comment="消息内容")
@@ -185,6 +230,12 @@ class TeamActivationRecord(Base):
         ),
         # 成员最近一次激活（派生成员状态与团队接口的 activation_id）按创建倒序取第一条，同时承担按成员查激活。
         Index("ix_team_activations_member_latest", "member_id", "sequence"),
+        Index(
+            "ix_team_activations_turn_sequence",
+            "turn_id",
+            "sequence",
+            postgresql_where=text("turn_id IS NOT NULL"),
+        ),
         {"schema": "runtime", "comment": "团队成员激活记录"},
     )
 
@@ -207,6 +258,19 @@ class TeamActivationRecord(Base):
     member_id: Mapped[UUID] = mapped_column(
         ForeignKey("runtime.team_members.id", ondelete="CASCADE"),
         comment="被激活的成员ID（关联 team_members.id 主键）",
+    )
+    turn_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="协作回合ID（关联 session_turns.id 主键），普通激活为空",
+    )
+    assignment_id: Mapped[UUID | None] = mapped_column(
+        nullable=True,
+        comment="本轮分工ID，对应 session_turns.collaboration.members[].assignment_id",
+    )
+    read_only: Mapped[bool] = mapped_column(
+        default=False,
+        server_default=false(),
+        comment="本次激活是否仅允许只读工具，恢复时沿用",
     )
     status: Mapped[str] = mapped_column(
         String(32),

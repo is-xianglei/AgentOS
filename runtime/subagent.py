@@ -1,8 +1,9 @@
 """子代理运行器：一次性子代理(Agent 工具、Workflow 成员)的 ReAct 循环，子代理与队友共用的工具审核执行，
 以及队友激活开始时的准备（模型、工具边界、继承的记忆，见 prepare_activation）。
 
-运行器复用父运行的 AsyncSession，运行记录、工具调用账本、会话配置、继承记忆与权限判断均经异步 Service 访问。
-模型解析使用当前运行会话。队友激活的工作周期由 runtime/teammate.py 运行。
+普通 Agent 工具复用父运行的 AsyncSession，Workflow 成员使用独立会话。
+运行记录、工具调用账本、会话配置、继承记忆与权限判断均经异步 Service 访问。
+Team 队友由 Mailbox 投递唤醒，工作周期由 runtime/teammate.py 运行。
 """
 
 import asyncio
@@ -53,8 +54,15 @@ from harness.domain.budget import ToolCallBudget
 from harness.domain.context import messages_from_rows
 from harness.domain.memory import TurnRef
 from harness.domain.messages import AssistantMessage, ToolCall, ToolResult, UserMessage
+from harness.domain.prompts.collaboration import COLLABORATION_RULES
+from harness.domain.prompts.subagents import (
+    DELEGATE_DENIAL_HEADER,
+    VERIFICATION_EXHAUSTED,
+    VERIFICATION_TRUNCATED,
+)
 from harness.domain.review import SOURCE_BUDGET, ReviewRequest
-from harness.domain.roles.subagent import SubAgent, SubAgentSpec
+from harness.domain.roles.reports import parse_verdict
+from harness.domain.roles.subagent import AgentType, SubAgent, SubAgentSpec
 from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.tool import ScopedGrant, ToolCaller, ToolCallKey, ToolProfile, WakeSink
 from runtime.artifact_context import load_model_artifacts
@@ -71,9 +79,6 @@ from tools.actions import ToolGateway
 from tools.service import LedgerEntry
 
 logger = logging.getLogger(__name__)
-
-# 被拒摘要里每次调用入参预览的最大字符数:够默认 Agent 认出是哪一步,又不把大段写入内容塞回上下文。
-DENIED_INPUT_PREVIEW_MAX_CHARS = 200
 
 # 子代理并发闸门。进程级信号量,按配置的并发上限做背压:
 # 超额的 Agent 调用在此排队而非直接失败,避免一次派发过多子代理打满上游速率限制。
@@ -99,10 +104,10 @@ class SubAgentRunnerFactory(Protocol):
 
 @dataclass(frozen=True)
 class TeammateLaunch:
-    """队友一次激活的运行边界，激活开始时按会话当前的 lead 回合配置算一次。
+    """队友一次激活的运行边界，激活开始时按所属的负责人回合解析。
 
-    工具边界继承 lead 本回合的工具名单与 Skill 白名单，作用域工具按成员规格继承；
-    parent_turn_id 是会话最近一轮 lead 回合，队友只读继承它冻结的记忆正文。
+    工具边界继承负责人本回合的工具名单与 Skill 白名单，作用域工具按成员规格继承。
+    parent_turn_id 用于只读继承父回合冻结的记忆正文。
     """
 
     spec: SubAgentSpec
@@ -145,28 +150,17 @@ class DeniedToolCall:
     """被委派 Agent 一次被权限裁决拒绝的工具调用,用于在结果末尾生成被拒摘要。"""
 
     tool_name: str
-    input_args: dict[str, Any]
+    tool_call_id: str
     # 动态权限层的判定:ask(需审批,无审批通道而坍缩为拒绝)或 deny。
     behavior: str
-    reason: str
 
 
 def _render_denied_summary(denied_calls: list[DeniedToolCall]) -> str:
-    """把实际拒绝记录渲染成追加在报告末尾的摘要,不依赖子模型自述。"""
-    header = (
-        "[运行时附注] 以下工具调用被拒绝,未执行(依据运行时的实际拒绝记录生成)。"
-        "如确需这些操作,请在主会话中自行重新调用,按正常流程审批:"
-    )
-    lines = [header]
+    """仅转发调用标识和审核结论，避免把参数原文或内部原因带入主会话。"""
+    lines = [DELEGATE_DENIAL_HEADER]
     for call in denied_calls:
-        preview = json.dumps(call.input_args, ensure_ascii=False, default=str)
-        if len(preview) > DENIED_INPUT_PREVIEW_MAX_CHARS:
-            preview = preview[:DENIED_INPUT_PREVIEW_MAX_CHARS] + "…(已截断)"
-        if call.behavior == "ask":
-            reason = "需要用户审批,被委派的 Agent 没有审批通道"
-        else:
-            reason = call.reason
-        lines.append(f"- {call.tool_name} {preview}:{reason}")
+        entry = {"id": call.tool_call_id, "tool": call.tool_name, "behavior": call.behavior}
+        lines.append(json.dumps(entry, ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -207,12 +201,14 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
         role: SubAgent,
         *,
         denied_calls: list[DeniedToolCall] | None = None,
+        independent_member: bool = False,
     ) -> None:
         self._runner = runner
         self._run = run
         self.messages = messages
         self._role = role
         self._denied_calls = denied_calls
+        self._independent_member = independent_member
         # 最近一次非空文本，轮次耗尽时作为截断报告的正文。
         self._last_text = ""
 
@@ -260,18 +256,29 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
             budget=run.budget,
             denied_calls=self._denied_calls,
             policies=run.policies,
+            independent_member=self._independent_member,
         )
         return None
 
     async def flush(self) -> None:
-        """循环策略接口要求的收尾钩子；数据库写入由根执行统一提交。"""
+        """独立成员在工具批次结束时提交，普通 Agent 工具的写入仍由根执行提交。"""
 
     async def on_no_tool_calls(
         self,
         loop_round: LoopRound,
         reply: StepResult,
     ) -> LoopExit[tuple[str, int]] | None:
-        return LoopExit((reply.text, loop_round.index + 1))
+        spec = self._run.spec
+        report = reply.text
+        if (
+            spec.agent_type is AgentType.VERIFICATION
+            and spec.agent_id is None
+            and reply.llm_result.stop_reason not in ("stop", "end_turn", "stop_sequence")
+            and parse_verdict(report) == "PASS"
+        ):
+            # 持久化前标记未完整返回的报告，避免恢复时仅凭末行误采信通过结论。
+            report = f"{report}\n\n{VERIFICATION_TRUNCATED}"
+        return LoopExit((report, loop_round.index + 1))
 
     async def on_exhausted(self) -> tuple[str, int]:
         # 抛异常会让整轮子代理白跑,截断报告 + 明确标注仍可供主代理判断与补做。
@@ -287,7 +294,10 @@ class SubAgentLoopPolicy(LoopPolicy[tuple[str, int]]):
         notice = f"[注意] 子代理已达 {spec.max_rounds} 轮工具调用上限,以下为截断的中间结论:"
         rounds = max(1, spec.max_rounds)
         if self._last_text:
-            return f"{notice}\n\n{self._last_text}", rounds
+            notice = f"{notice}\n\n{self._last_text}"
+        if spec.agent_type is AgentType.VERIFICATION and spec.agent_id is None:
+            # 中间文本可能含有 PASS，补写结果时仍要知道最后一轮未完成。
+            notice = f"{notice}\n\n{VERIFICATION_EXHAUSTED}"
         return notice, rounds
 
 
@@ -402,9 +412,8 @@ async def execute_reviewed_tool_calls(
                 denied_calls.append(
                     DeniedToolCall(
                         tool_name=tool_call.tool_name,
-                        input_args=tool_call.arguments,
+                        tool_call_id=tool_call.id,
                         behavior=behavior,
-                        reason=decision.reason,
                     )
                 )
         if results is not None:
@@ -463,7 +472,7 @@ async def emit_tool_result(
 
 
 class SubAgentRunner:
-    """在父执行内运行子代理；事件经父执行的 bus 发出，归属是 SubRun（父键指回发起它的调用）。不持有数据库会话。"""
+    """子代理事件经父执行的 bus 发出，归属是 SubRun（父键指回发起它的调用）。"""
 
     def __init__(
         self,
@@ -531,6 +540,9 @@ class SubAgentRunner:
         registry = self.tools
         if parent_allowed_tool_names is not None:
             registry = registry.only(*parent_allowed_tool_names)
+            # 应用主线上的同名工具绑定草稿。子运行按名称查平台工具时不能换成会话沙箱。
+            if "application_describe_draft" in parent_allowed_tool_names:
+                registry = registry.without("Read", "Glob", "Grep", "Edit", "Write", "Bash")
         registry = spec.resolve_tools(registry)
         names = self.policies.callable_names(registry.names, profile)
         return registry.only(*names)
@@ -590,17 +602,21 @@ class SubAgentRunner:
         parent_allowed_tool_names: frozenset[str] | None = None,
         allowed_skill_names: frozenset[str] | None = None,
         scoped: ScopedGrant | None = None,
+        task_summary: str | None = None,
     ) -> str:
-        """无状态执行一次子代理:按 spec 配置跑 ReAct 并返回报告。
+        """按规格执行一次 Agent 委派或 Workflow 成员任务，返回最终报告。
 
-        不依赖团队成员或收件箱,prompt 由调用方(Agent 工具、Workflow 编排)直接给出。
-        parent 是发起它的父调用,运行记录据此指回;
-        父回合即根运行(parent.run_id),记忆继承按它。
-        member_name 是 spec 的运行标识(内置即 agent_type 值),记进运行记录并作网关的 principal_name;
-        事件归属是 SubRun:父键取 parent.tool_use_id,显示名取 spec.public_name。
-        scoped 是父执行交来的作用域工具：全部工具进策略全集，visible 内的进可见集；None 表示没有。
+        parent 指向父调用，按 parent.run_id 继承记忆，按 parent.tool_use_id 归属事件。
+        Workflow 传入 task_summary，使用独立事务，运行记录和进度只展示公开任务摘要。
+        普通 Agent 使用调用方事务和原始任务文本。
         """
         user_message = UserMessage(text=prompt) if isinstance(prompt, str) else prompt
+        member_run = task_summary is not None
+        public_task = user_message.text
+        if member_run:
+            public_task = task_summary or spec.public_name
+            reminder = spec.critical_reminder or ""
+            spec = replace(spec, critical_reminder=f"{reminder}\n{COLLABORATION_RULES}".strip())
         parent_turn_id = parent.run_id
         member_name = spec.runtime_name
         # 显示名只算一次：不带运行标识的前缀、不截断，运行记录记下的是运行当时的名字。
@@ -653,18 +669,20 @@ class SubAgentRunner:
                     workspace_id,
                 )
             role = SubAgent(spec=spec, memory_prefix=rendered_memories)
-            # 建记录一次写即提交，带根运行的执行权检查；运行记录属 team 域，经其 Service 写入。
+            # Workflow 成员先持久化再发进度。普通 Agent 工具由调用方提交。
             run_id = await open_subagent_run(
                 self.db,
                 SubAgentRunStart(
                     session_id=session_id,
                     member_name=member_name,
-                    prompt=user_message.text,
+                    prompt=public_task,
                     agent_id=spec.agent_id,
                     parent=parent,
                     agent_name=agent_name,
                 ),
             )
+            if member_run:
+                await self.db.commit()
             # 内部身份交给网关与 Hook;事件归属只在这里构造:父键等于主线 tool_use 的 tool.id
             # 或成员卡的 member_id(都是 subagent_runs.tool_use_id),sub_run_id 是刚建的记录。
             actor = subagent_actor(member_name)
@@ -680,6 +698,7 @@ class SubAgentRunner:
                 policies=policies,
                 sandboxes=self.sandboxes,
                 wake=self.wake,
+                independent_member=member_run,
             )
             tool_gateway = ToolGateway.from_registry(
                 calls,
@@ -697,10 +716,8 @@ class SubAgentRunner:
             assembler = TurnEventAssembler(
                 origin, session_id, turn_id=parent_turn_id, source_of=policies.source_of
             )
-            await self._emit_event(
-                StreamEvent.turn_start(origin, session_id, task=user_message.text)
-            )
             try:
+                await self._emit_event(StreamEvent.turn_start(origin, session_id, task=public_task))
                 report, rounds = await self._run_react_loop(
                     session_id,
                     actor,
@@ -717,10 +734,14 @@ class SubAgentRunner:
                     allowed_skill_names=allowed_skill_names,
                     denied_calls=denied_calls,
                     policies=policies,
+                    independent_member=member_run,
                 )
+                if member_run and not report.strip():
+                    raise AgentException.message("成员未返回有效成果")
             except Exception as exc:
                 await self._fail(
-                    origin, member_name, session_id, parent_turn_id, run_id, exc, started_at
+                    origin, member_name, session_id, parent_turn_id, run_id, exc, started_at,
+                    member_run=member_run,
                 )
                 raise
         if denied_calls:
@@ -728,14 +749,25 @@ class SubAgentRunner:
         await self.bus.flush()
         stream_offset = await self.bus.reserve()
         try:
-            await finish_subagent_run(
+            saved = await finish_subagent_run(
                 self.db, run_id, report, None, stream_offset=stream_offset
             )
+            if member_run:
+                if not saved:
+                    raise AgentException.message("成员任务已停止，无法提交结果", status_code=409)
+                await self.db.commit()
+        except asyncio.CancelledError:
+            await self.bus.release(stream_offset)
+            raise
         except Exception as exc:
             await self.bus.release(stream_offset)
             # 成功写失败按失败收尾：发 error、不发 turn_end。
+            if member_run:
+                # 不得让失败收尾的提交连带写入上一次未确认的成功结果。
+                await self.db.rollback()
             await self._fail(
-                origin, member_name, session_id, parent_turn_id, run_id, exc, started_at
+                origin, member_name, session_id, parent_turn_id, run_id, exc, started_at,
+                member_run=member_run,
             )
             raise
         result = assembler.last_result
@@ -763,6 +795,8 @@ class SubAgentRunner:
         run_id: UUID,
         exc: Exception,
         started_at: float,
+        *,
+        member_run: bool,
     ) -> None:
         """turn_start 之后的失败收尾：先尽力补写 failed，再无条件发子运行 error；原异常由调用处上抛。
 
@@ -776,13 +810,23 @@ class SubAgentRunner:
             "duration_ms": round((time.perf_counter() - started_at) * 1000, 2),
         }
         logger.exception("子代理运行失败", extra=context)
+        message = "成员执行失败，请检查任务状态后重试" if member_run else str(exc)
         stream_offset = await self.bus.reserve()
         try:
+            if member_run and not self.db.is_active:
+                await self.db.rollback()
             await finish_subagent_run(
-                self.db, run_id, None, str(exc), stream_offset=stream_offset
+                self.db, run_id, None, message, stream_offset=stream_offset
             )
+            if member_run:
+                await self.db.commit()
+        except asyncio.CancelledError:
+            await self.bus.release(stream_offset)
+            raise
         except Exception:
             await self.bus.release(stream_offset)
+            # 预留已释放，错误事件须作为实时事件重新分配序号。
+            stream_offset = None
             logger.exception(
                 "子代理失败收尾写入失败，仍发出子运行 error，子运行记录 ID=%s",
                 run_id,
@@ -791,7 +835,7 @@ class SubAgentRunner:
         event = StreamEvent.error_event(
             origin,
             session_id,
-            ErrorInfo(code="SUBAGENT_RUN_FAILED", message=str(exc), fatal=True),
+            ErrorInfo(code="SUBAGENT_RUN_FAILED", message=message, fatal=True),
         )
         event.sequence = stream_offset
         await self._emit_event(event)
@@ -850,7 +894,6 @@ class SubAgentRunner:
         )
         if recall is None:
             return None
-        # 子代理只继承正文，父 Turn 的记忆目录不进子代理的系统提示。
         return recall.message_prefix
 
     async def _emit_event(self, event: StreamEvent) -> None:
@@ -860,6 +903,16 @@ class SubAgentRunner:
     def _model_step(self, assembler: TurnEventAssembler) -> AgentStep:
         """每轮调模型的单步执行器：中立事件经装配器补齐归属与 index 后发到父 bus。"""
         return AgentStep(self.llm, assembler, self._emit_event)
+
+    async def _commit_member_batch(self) -> None:
+        """独立成员在等待模型前结束配置读取或工具批次，失败时先回滚再交由运行器记错。"""
+        if not self.db.in_transaction():
+            return
+        try:
+            await self.db.commit()
+        except BaseException:
+            await self.db.rollback()
+            raise
 
     async def _execute_tool_calls(
         self,
@@ -878,14 +931,23 @@ class SubAgentRunner:
         budget: ToolCallBudget | None = None,
         denied_calls: list[DeniedToolCall] | None = None,
         policies: ToolSet | None = None,
+        independent_member: bool = False,
     ) -> None:
         """裁决并执行一轮 tool_use,把结果追加回 messages；见 execute_reviewed_tool_calls。"""
         if policies is None:
             policies = self.policies
+        pending: list[StreamEvent] = []
+
+        async def emit_result(event: StreamEvent) -> None:
+            if independent_member:
+                pending.append(event)
+            else:
+                await self._emit_event(event)
+
         await execute_reviewed_tool_calls(
             ReviewedCalls(
                 reviewer=self.reviewer,
-                emit=self._emit_event,
+                emit=emit_result,
                 origin=origin,
                 policies=policies,
                 gateway=tool_gateway,
@@ -902,6 +964,11 @@ class SubAgentRunner:
             budget=budget,
             denied_calls=denied_calls,
         )
+        if independent_member:
+            # 先提交工具账本再发出结果，避免回滚的操作在成员卡里显示为成功。
+            await self._commit_member_batch()
+            for event in pending:
+                await self._emit_event(event)
 
     async def _run_react_loop(
         self,
@@ -921,6 +988,7 @@ class SubAgentRunner:
         allowed_skill_names: frozenset[str] | None = None,
         denied_calls: list[DeniedToolCall] | None = None,
         policies: ToolSet,
+        independent_member: bool,
     ) -> tuple[str, int]:
         """执行子代理 ReAct 循环,返回报告与实际执行轮数。系统提示由角色组装,轮次上限取自 spec。
 
@@ -928,6 +996,8 @@ class SubAgentRunner:
         policies 是本次执行的策略全集。
         """
         model_settings = await self._configure_model(session_id, spec, workspace_id, user_id)
+        if independent_member and not self._llm_injected:
+            await self._commit_member_batch()
         run = SubAgentLoopRun(
             session_id=session_id,
             actor=actor,
@@ -952,6 +1022,7 @@ class SubAgentRunner:
             [{"role": "user", "content": prompt.to_content()}],
             role,
             denied_calls=denied_calls,
+            independent_member=independent_member,
         )
         step = self._model_step(assembler)
         return await run_react_loop(policy, step, max_rounds=max(1, spec.max_rounds))

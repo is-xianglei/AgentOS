@@ -1,2 +1,5 @@
 /node_modules/
 /dist/
+
+# 仓库根目录会忽略 Python 的 lib/，这里保留模板的组件工具。
+!/src/lib/

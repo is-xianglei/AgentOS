@@ -4,12 +4,15 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.routing import APIRoute
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from api.pagination import Pagination
+from authorization.endpoints import ENDPOINTS, SCOPED_ENDPOINTS
 from authorization.schemas import (
     MemberRolesUpdateRequest,
-    PermissionResponse,
+    PermissionDetailResponse,
+    PermissionEndpointResponse,
     RoleCreateRequest,
     RoleMemberResponse,
     RoleMembersUpdateRequest,
@@ -34,11 +37,36 @@ async def scoped_workspace(workspace_id: UUID, current: CurrentWorkspaceId) -> U
 Workspace = Annotated[UUID, Depends(scoped_workspace)]
 
 
-@router.get("/permissions", response_model=ApiResponse[list[PermissionResponse]])
+def _permission_endpoints(request: Request) -> dict[str, list[PermissionEndpointResponse]]:
+    """只展示实际挂载且已登记的接口，使用包含路由前缀的路径模板。"""
+    result: dict[str, list[PermissionEndpointResponse]] = {}
+    for route in request.app.routes:
+        if not isinstance(route, APIRoute) or not route.include_in_schema:
+            continue
+        module = route.endpoint.__module__
+        name = route.endpoint.__name__
+        codes = SCOPED_ENDPOINTS.get(module, {}).get(name)
+        if codes is None:
+            rules = ENDPOINTS.get(module, {})
+            codes = tuple(code for code, names in rules.items() if name in names)
+        for code in codes:
+            for method in sorted(route.methods):
+                endpoint = PermissionEndpointResponse(method=method, path=route.path_format)
+                result.setdefault(code.value, []).append(endpoint)
+    return result
+
+
+@router.get("/permissions", response_model=ApiResponse[list[PermissionDetailResponse]])
 async def list_permissions(
     request: Request, scope: Workspace, user: CurrentUser, db: DatabaseSession
 ) -> dict[str, Any]:
-    return ok(await AuthorizationService(db).list_permissions(scope, user.id), request)
+    permissions = await AuthorizationService(db).list_permissions(scope, user.id)
+    endpoints = _permission_endpoints(request)
+    details = [
+        PermissionDetailResponse(**item.model_dump(), endpoints=endpoints.get(item.code, []))
+        for item in permissions
+    ]
+    return ok(details, request)
 
 
 @router.get("/roles", response_model=ApiResponse[PageResponse[RoleResponse]])

@@ -32,6 +32,7 @@ from harness.domain.tool import (
     ToolProfile,
     WakeSink,
 )
+from runtime.execution import commit_tool_batch
 from runtime.operations.calls import (
     ResultTarget,
     RunCall,
@@ -54,6 +55,7 @@ class RunCalls:
     caller 是账本里的发起方（None 表示没有根运行，记录不带账本键，只在测试里出现）；target 是结果行去处，
     None 表示历史只在内存里；bus 是本执行的事件出口，工具结果写入当前 AsyncSession 后在这里发出 tool_result；
     sandboxes 是组装根注入的会话沙箱入口，按调用给出门面；wake 是本进程的运行启动提示口。
+    independent_member 仅用于独立持有数据库会话的协作成员，允许在执行前单独提交工具意图。
     """
 
     def __init__(
@@ -68,6 +70,7 @@ class RunCalls:
         policies: ToolSet,
         sandboxes: SandboxAccess,
         wake: WakeSink,
+        independent_member: bool = False,
     ) -> None:
         self._sandboxes = sandboxes
         self.db = db
@@ -77,7 +80,8 @@ class RunCalls:
         self._target = target
         self._bus = bus
         self._agent_id = agent_id
-        self._policies = policies
+        self.policies = policies
+        self._independent_member = independent_member
         # 已在网关里写过结果行的调用，收尾时不再写第二遍。
         self._written: set[str] = set()
 
@@ -113,6 +117,7 @@ class RunCalls:
                 tmp_root=None if tmp_root is None else str(tmp_root),
                 db=self.db,
                 call=call,
+                commit_tool_batch=commit_tool_batch,
             )
         )
 
@@ -131,8 +136,8 @@ class RunCalls:
             session_id=self._session_id,
             tool_name=tool_call.tool_name,
             key=key,
-            replay=self._policies.policy_for(tool_call.tool_name).replay,
-            source=self._policies.source_of(tool_call.tool_name),
+            replay=self.policies.policy_for(tool_call.tool_name).replay,
+            source=self.policies.source_of(tool_call.tool_name),
             agent_id=agent_id if agent_id is not None else self._agent_id,
             message_id=message_id,
         )
@@ -246,7 +251,15 @@ class _RunLedger:
 
     async def start(self, tool_name: str, input_args: dict[str, Any]) -> object:
         self._input_args = input_args
-        return await self._calls._write(start_call, self._call, input_args, self._existing)
+        ticket = await self._calls._write(start_call, self._call, input_args, self._existing)
+        if self._calls._independent_member and self._call.ledger.replay is not ReplayPolicy.SAFE:
+            # 成员按整项任务恢复。外部操作一旦开始，即使进程中断也要能查到不可重放的意图。
+            try:
+                await self._calls.db.commit()
+            except BaseException:
+                await self._calls.db.rollback()
+                raise
+        return ticket
 
     async def fail(self, ref: object, message: str) -> None:
         assert isinstance(ref, LedgerTicket)

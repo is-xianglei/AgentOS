@@ -22,6 +22,7 @@ from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, UUIDPrimaryKey
+from memory.scope import MemoryScopeKind
 
 
 class MemorySpaceRecord(Base):
@@ -100,6 +101,11 @@ class MemoryItemRecord(Base):
             "source_kind IN ('explicit', 'extracted', 'dream', 'manual')",
             name="ck_memory_items_source_kind",
         ),
+        CheckConstraint(
+            "(scope_kind IN ('user', 'unassigned') AND scope_id IS NULL) OR "
+            "(scope_kind IN ('application', 'session') AND scope_id IS NOT NULL)",
+            name="ck_memory_items_scope",
+        ),
         CheckConstraint("version >= 1", name="ck_memory_items_version"),
         CheckConstraint("use_count >= 0", name="ck_memory_items_use_count"),
         CheckConstraint(
@@ -109,8 +115,11 @@ class MemoryItemRecord(Base):
         Index(
             "uq_memory_items_active_memory_key",
             "space_id",
+            "scope_kind",
+            "scope_id",
             "memory_key",
             unique=True,
+            postgresql_nulls_not_distinct=True,
             postgresql_where=text("status = 'active' AND is_deleted = false"),
         ),
         Index(
@@ -128,6 +137,14 @@ class MemoryItemRecord(Base):
         ForeignKey("memory.memory_spaces.id", ondelete="CASCADE"),
         index=True,
         comment="所属Memory空间ID（关联 memory_spaces.id 主键）",
+    )
+    scope_kind: Mapped[MemoryScopeKind] = mapped_column(
+        String(16),
+        server_default="unassigned",
+        comment="召回范围：user 用户偏好、application 应用、session 会话、unassigned 未归属",
+    )
+    scope_id: Mapped[UUID | None] = mapped_column(
+        comment="范围目标ID（application 关联 applications.id 主键，session 关联 sessions.id 主键，其他为空）",
     )
     memory_key: Mapped[str] = mapped_column(
         String(160),
@@ -350,7 +367,7 @@ class TurnMemoryContextRecord(Base):
     rendered_catalog: Mapped[str] = mapped_column(
         Text,
         default="",
-        comment="发给主模型的精确Catalog文本",
+        comment="旧轮次发送给主模型的记忆目录，新轮次留空",
     )
     rendered_memories: Mapped[str] = mapped_column(
         Text,
@@ -369,7 +386,7 @@ class TurnMemoryContextRecord(Base):
     byte_count: Mapped[int] = mapped_column(
         Integer,
         default=0,
-        comment="Catalog与相关Memory的UTF-8总字节数",
+        comment="本轮实际注入的记忆 UTF-8 字节数",
     )
 
 

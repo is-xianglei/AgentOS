@@ -214,6 +214,18 @@ class AgentRepository:
             create=lambda target_id: AgentToolRecord(agent_id=agent_id, tool_id=target_id),
         )
 
+    async def soft_delete_tool_bindings(self, tool_ids: tuple[UUID, ...]) -> None:
+        """内置工具目录由所有工作区共用，下架时解除对这些工具的有效绑定。"""
+        stmt = (
+            update(AgentToolRecord)
+            .where(
+                AgentToolRecord.tool_id.in_(tool_ids),
+                AgentToolRecord.is_deleted.is_(False),
+            )
+            .values(is_deleted=True, deleted_at=func.now())
+        )
+        await self.db.execute(stmt)
+
     async def replace_skill_bindings(
         self,
         agent_id: UUID,

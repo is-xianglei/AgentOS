@@ -37,10 +37,13 @@ class PipelineRepository:
             PipelineRecord.id == pipeline_id, PipelineRecord.workspace_id == workspace_id
         )
         if for_update:
-            stmt = stmt.with_for_update(key_share=True)
+            # 长时间校验后可能仍持有旧 ORM 实例，拿到行锁时必须以数据库中的草稿为准。
+            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def name_taken(self, workspace_id: UUID, name: str, *, exclude_id: UUID | None = None) -> bool:
+    async def name_taken(
+        self, workspace_id: UUID, name: str, *, exclude_id: UUID | None = None
+    ) -> bool:
         stmt = select(PipelineRecord.id).where(
             PipelineRecord.workspace_id == workspace_id, PipelineRecord.name == name
         )
@@ -66,7 +69,7 @@ class PipelineRepository:
                 PipelineRecord.name.ilike(pattern, escape="\\")
                 | cast(PipelineRecord.id, String).ilike(pattern, escape="\\")
             )
-        if engine in {"n8n", "python"}:
+        if engine in {"n8n", "python", "sql"}:
             stmt = stmt.where(PipelineRecord.engine == engine)
         stmt = (
             stmt.where(PipelineRecord.status == status)
@@ -85,7 +88,9 @@ class PipelineRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def run_days(self, pipeline_ids: Sequence[UUID], since: datetime) -> list[tuple[datetime, str]]:
+    async def run_days(
+        self, pipeline_ids: Sequence[UUID], since: datetime
+    ) -> list[tuple[datetime, str]]:
         if not pipeline_ids:
             return []
         stmt = select(PipelineRunRecord.created_at, PipelineRunRecord.status).where(

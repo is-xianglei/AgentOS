@@ -204,7 +204,8 @@ async def dry_run_rows(
 
 @router.post(
     "/{pipeline_id}/validate-definitions",
-    summary="全量校验字段契约",
+    summary="校验字段契约",
+    description="SQL 复用暂存的预览样本，Python 和 n8n 校验完整暂存输出。",
     response_model=ApiResponse[ValidationResult],
 )
 async def validate_definitions(

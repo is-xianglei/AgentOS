@@ -1,12 +1,14 @@
 """把 provider 中立流事件装配成对外协议 StreamEvent 的装配器。"""
 
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import replace
+from typing import Any
 from uuid import UUID
 
-from core.context_usage import ContextWindow
+from core.context_usage import ContextPhase, ContextWindow
 from core.errors import AgentException
 from core.events import Attribution, StreamEvent
 from harness.app.ports import ModelEventKind, ModelStreamEvent, ModelTurnResult
@@ -15,6 +17,48 @@ logger = logging.getLogger(__name__)
 
 # tool_calls.tool_use_id 的列宽；改写出的 ID 不超过它。
 TOOL_USE_ID_MAX_LENGTH = 128
+# 增量按字节累积，避免每个 delta 都触发事件持久化或从头扫描全文。
+_USAGE_INTERVAL_SECONDS = 0.25
+
+
+def _complete_window(
+    window: ContextWindow,
+    result: ModelTurnResult,
+    provider: str | None,
+    output_bytes: int,
+) -> ContextWindow:
+    """终局按字段校准，供应商只返回一项时继续保留另一项的估算。"""
+    usage = result.usage
+    phase: ContextPhase = "tool_running" if result.tool_calls else "completed"
+    input_tokens = usage.context_input_tokens(provider) if usage is not None else None
+    output_tokens = usage.output_tokens if usage is not None and usage.output_tokens_known else None
+    # 兼容端点可能把缺失的用量填成零。确有生成内容时应保留估计，空回复仍允许零输出。
+    if output_tokens == 0 and (
+        output_bytes
+        or result.text
+        or result.tool_calls
+        or any(block.text for block in result.thinking)
+    ):
+        output_tokens = None
+    precise = input_tokens is not None and output_tokens is not None
+    if input_tokens is None:
+        input_tokens = window.input_tokens
+    if output_tokens is None:
+        # 终局可能包含没有 delta 的文本或工具参数。起始 usage 与增量有重叠，取大值。
+        final_bytes = len(result.text.encode())
+        final_bytes += sum(len(block.text.encode()) for block in result.thinking)
+        final_bytes = max(output_bytes, final_bytes)
+        for call in result.tool_calls:
+            text = json.dumps(call.to_dict(), ensure_ascii=False, separators=(",", ":"))
+            final_bytes += len(text.encode())
+        output_tokens = max((final_bytes + 3) // 4, window.output_tokens_so_far or 0)
+    return replace(
+        window,
+        phase=phase,
+        input_tokens=input_tokens,
+        output_tokens_so_far=output_tokens,
+        is_estimated=not precise,
+    )
 
 
 class ToolUseIds:
@@ -94,10 +138,11 @@ class TurnEventAssembler:
         self.tool_ids = ToolUseIds()
         # 单次 consume 内按 TOOL_USE 事件顺序记下的 (模型给的 ID, 实际 ID),终局结果据此对齐。
         self._renamed: list[tuple[str, str]] = []
-        # 以下三项均为单次 consume 的调用内状态,进入 consume 时重置。
+        # 单次 consume 的调用内状态，进入 consume 时重置。
         self._ref_to_index: dict[int, int] = {}
         self._open: set[int] = set()
         self._last_result: ModelTurnResult | None = None
+        self.last_context_window: dict[str, Any] | None = None
 
     @property
     def last_result(self) -> ModelTurnResult:
@@ -126,11 +171,15 @@ class TurnEventAssembler:
         self._ref_to_index = {}
         self._open = set()
         self._last_result = None
+        self.last_context_window = None
         self._renamed = []
         # TTFT 观测:起点与标志位都是单次 consume 的局部变量,不挂 self,
         # 避免污染装配器唯一的跨调用状态(块 index)。
         stream_started_at = time.perf_counter()
         first_delta_logged = False
+        output_bytes = 0
+        last_usage_time = stream_started_at
+        input_estimated = context_window is None or context_window.is_estimated
 
         if context_window is not None:
             yield StreamEvent.context_usage(self._session_id, context_window)
@@ -142,28 +191,42 @@ class TurnEventAssembler:
                     if measured.capacity is not None and updated.capacity is None:
                         updated = replace(updated, capacity=measured.capacity)
                     if measured.input_tokens is not None:
+                        input_estimated = measured.input_is_estimated
                         updated = replace(
-                            updated,
-                            input_tokens=measured.input_tokens,
-                            is_estimated=measured.input_is_estimated,
-                            phase="generating",
+                            updated, input_tokens=measured.input_tokens, phase="generating",
                         )
                     if measured.output_tokens is not None:
-                        updated = replace(updated, output_tokens_so_far=measured.output_tokens)
-                    if measured.input_breakdown is not None:
-                        updated = replace(updated, input_breakdown=measured.input_breakdown)
+                        updated = replace(
+                            updated,
+                            output_tokens_so_far=max(
+                                measured.output_tokens, updated.output_tokens_so_far or 0,
+                            ),
+                        )
+                    updated = replace(updated, is_estimated=input_estimated or output_bytes > 0)
                     if updated != context_window:
                         context_window = updated
                         yield StreamEvent.context_usage(self._session_id, context_window)
                 continue
-            if context_window is not None and context_window.phase == "assembling":
-                if event.kind is not ModelEventKind.TURN_RESULT:
-                    context_window = replace(context_window, phase="generating")
-                    yield StreamEvent.context_usage(self._session_id, context_window)
-            if not first_delta_logged and event.kind in {
-                ModelEventKind.TEXT_DELTA,
-                ModelEventKind.THINKING_DELTA,
-            }:
+            if (
+                context_window is not None
+                and context_window.phase == "assembling"
+                and event.kind is not ModelEventKind.TURN_RESULT
+            ):
+                context_window = replace(context_window, phase="generating")
+                yield StreamEvent.context_usage(self._session_id, context_window)
+            delta = event.kind in {ModelEventKind.TEXT_DELTA, ModelEventKind.THINKING_DELTA}
+            if context_window is not None and delta:
+                output_bytes += len(event.text.encode())
+                now = time.perf_counter()
+                if now - last_usage_time >= _USAGE_INTERVAL_SECONDS:
+                    last_usage_time = now
+                    tokens = (output_bytes + 3) // 4
+                    if tokens > (context_window.output_tokens_so_far or 0):
+                        context_window = replace(
+                            context_window, output_tokens_so_far=tokens, is_estimated=True,
+                        )
+                        yield StreamEvent.context_usage(self._session_id, context_window)
+            if not first_delta_logged and delta:
                 first_delta_logged = True
                 # 只记首个增量的 TTFT;delta 为高频事件,后续不再计时、不打日志。
                 logger.info(
@@ -226,11 +289,11 @@ class TurnEventAssembler:
                 continue
 
             if event.kind is ModelEventKind.BLOCK_STOP:
-                index = None
+                closing_index = None
                 if event.block_ref is not None:
-                    index = self._ref_to_index.get(event.block_ref)
+                    closing_index = self._ref_to_index.get(event.block_ref)
 
-                if index is None:
+                if closing_index is None:
                     # 关一个从没开过的块不损失信息,不值得炸掉整个 turn;
                     # 但照发会让前端收到 index 对不上的孤儿 stop,故丢弃并留日志。
                     logger.warning(
@@ -238,8 +301,8 @@ class TurnEventAssembler:
                         event.block_ref,
                     )
                     continue
-                self._open.discard(index)
-                yield StreamEvent.block_stop(self._origin, self._session_id, index)
+                self._open.discard(closing_index)
+                yield StreamEvent.block_stop(self._origin, self._session_id, closing_index)
                 continue
 
             if event.kind is ModelEventKind.TURN_RESULT:
@@ -268,20 +331,11 @@ class TurnEventAssembler:
             self._open.clear()
 
         if context_window is not None:
-            usage = self._last_result.usage
-            phase = "tool_running" if self._last_result.tool_calls else "completed"
-            if usage is not None:
-                input_tokens = usage.input_tokens
-                # Anthropic 分开报告缓存写入和命中。OpenAI 的命中已包含在 input_tokens。
-                if provider == "anthropic":
-                    input_tokens += usage.cache_creation_input_tokens + usage.cache_read_input_tokens
-                context_window = replace(
-                    context_window,
-                    input_tokens=input_tokens,
-                    output_tokens_so_far=usage.output_tokens,
-                    is_estimated=False,
-                )
-            yield StreamEvent.context_usage(self._session_id, replace(context_window, phase=phase))
+            final_window = _complete_window(context_window, self._last_result, provider, output_bytes)
+            final_event = StreamEvent.context_usage(self._session_id, final_window)
+            # 与 SSE 共享同一次采样及其时间戳，随 assistant 消息在一个事务中保存。
+            self.last_context_window = final_event.to_dict()["context_window"]
+            yield final_event
 
     def _align_tool_ids(self, result: ModelTurnResult) -> ModelTurnResult:
         """终局结果里的工具调用按出现顺序对上已发出的 tool_use 事件，ID 与事件一致。

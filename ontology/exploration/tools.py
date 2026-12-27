@@ -14,10 +14,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
 from harness.domain.tool import (
-    ALL_PROFILES,
-    ALL_PROFILES_AND_DELEGATE,
+    CONTEXT_LEADS,
+    LEAD_ONLY,
     PydanticTool,
     ReplayPolicy,
     ToolContext,
@@ -31,16 +33,22 @@ from ontology.exploration import service as exploration_service
 from ontology.exploration.schemas import ExplorationState
 from session.contexts import active_context, register_context_tools
 from session.models import SessionContextRecord
+from session.service import SessionService
 
 
 async def _context(
     db: AsyncSession, ctx: ToolContext, *, check_target: bool = True
 ) -> tuple[SessionContextRecord, UUID]:
+    if not ctx.is_context_lead or ctx.turn_id is None:
+        raise AgentException.message("业务澄清工具仅供当前轮次的主 Agent 调用", status_code=403)
     if ctx.user_id is None or ctx.workspace_id is None:
         raise AgentException.message("业务澄清工具需要在工作区会话里使用")
+    context_id = await SessionService(db).require_turn_context_id(
+        ctx.session_id, ctx.turn_id, ctx.user_id, ctx.workspace_id
+    )
     context = await active_context(db, ctx.session_id)
-    if context is None or context.kind != EXPLORATION_KIND:
-        raise AgentException.message("当前会话没有活跃的业务澄清上下文")
+    if context is None or context.id != context_id or context.kind != EXPLORATION_KIND:
+        raise AgentException.message("本轮业务澄清上下文已失效", status_code=409)
     kind = exploration_service.require_kind()
     if not await kind.can_write(db, context, ctx.user_id, ctx.workspace_id):
         raise AgentException.message("只有会话创建者可以修改业务画布", status_code=403)
@@ -82,8 +90,8 @@ class GetCanvasElementsTool(PydanticTool):
     policy = tool_policy(
         "get_canvas_elements",
         "leaf",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -116,7 +124,7 @@ class UpsertElementsInput(BaseModel):
     )
     expected_canvas_version: int | None = Field(
         default=None,
-        description="读取时的 canvas_version；同一回合内连续写入可省略",
+        description="传入最近一次读取或写入回执中的 canvas_version，版本冲突时先重读",
     )
 
     @field_validator("kind")
@@ -150,8 +158,8 @@ class UpsertElementsTool(PydanticTool):
     policy = tool_policy(
         "upsert_elements",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -180,7 +188,8 @@ class UpsertElementsTool(PydanticTool):
         # 先读取加锁后的 revision，再按调用方预期版本合并。
         await db.refresh(context, with_for_update={"key_share": True})
         state = ExplorationState.model_validate(context.state or {})
-        before = {int(item["id"]) for item in state.canvas.get(args.kind) or []}
+        original = canvas_ops.normalize_canvas(state.canvas)
+        before = {item["id"]: item for item in original[args.kind]}
         merged = canvas_ops.merge_elements(
             state.canvas,
             args.kind,
@@ -188,12 +197,13 @@ class UpsertElementsTool(PydanticTool):
             expected_revision=args.expected_canvas_version,
         )
         saved = await exploration_service.save_canvas(db, context, merged)
-        after = {int(item["id"]) for item in saved[args.kind]}
+        after = {item["id"]: item for item in saved[args.kind]}
+        changed = [key for key in before.keys() & after.keys() if before[key] != after[key]]
         payload = {
             "canvas_version": saved["revision"],
             "kind": args.kind,
-            "created_ids": sorted(after - before),
-            "updated_ids": sorted(after & before),
+            "created_ids": sorted(after.keys() - before.keys()),
+            "updated_ids": sorted(changed),
             "counts": canvas_ops.canvas_counts(saved),
         }
         return json.dumps(payload, ensure_ascii=False, default=str)
@@ -215,8 +225,8 @@ class RemoveElementsTool(PydanticTool):
     policy = tool_policy(
         "remove_elements",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -243,13 +253,72 @@ class RemoveElementsTool(PydanticTool):
 
 
 # ---------------------------------------------------------------------------
+async def _read_review_context(db: AsyncSession, ctx: ToolContext) -> SessionContextRecord:
+    """账本和草稿明细包含历史决定，按本次身份重新核对工作区读权限。"""
+    context, user_id = await _context(db, ctx)
+    assert ctx.workspace_id is not None
+    await AuthorizationService(db).require(ctx.workspace_id, user_id, Permission.ONTOLOGY_READ)
+    return context
+
+
+class GetExplorationQuestionsInput(BaseModel):
+    question_id: UUID | None = Field(default=None, description="指定账本问题 ID，核对完整候选和答案")
+    status: Literal["open", "resolved", "dismissed"] | None = Field(
+        default=None, description="按状态筛选，省略时含已回答的历史问题",
+    )
+    offset: int = Field(default=0, ge=0, description="分页偏移")
+    limit: int = Field(default=10, ge=1, le=50, description="每页问题数")
+
+
+class GetExplorationQuestionsTool(PydanticTool):
+    name = "get_exploration_questions"
+    description = (
+        "只读重查当前画布的澄清账本，含原问题、目标、原序候选、答案和状态。"
+        "gate_issue 表示已回答但画布尚未落实的阻塞项。核对 ID 和选项后再处理指代。"
+    )
+    input_model = GetExplorationQuestionsInput
+    policy = tool_policy(
+        "get_exploration_questions",
+        "leaf",
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
+        replay=ReplayPolicy.SAFE,
+    )
+
+    async def run(self, args: GetExplorationQuestionsInput, ctx: ToolContext) -> str:
+        db = ctx.require_db()
+        context = await _read_review_context(db, ctx)
+        state = ExplorationState.model_validate(context.state)
+        canvas = canvas_ops.normalize_canvas(state.canvas)
+        readiness, rows = await exploration_service.question_ledger(db, context.id, canvas)
+        if args.question_id is not None:
+            rows = [row for row in rows if row["id"] == str(args.question_id)]
+        if args.status is not None:
+            rows = [row for row in rows if row["status"] == args.status]
+        end = args.offset + args.limit
+        payload = {
+            "canvas_version": canvas["revision"],
+            "ready": readiness["ready"],
+            "blocking_count": readiness["blocking_count"],
+            "total": len(rows),
+            "next_offset": end if end < len(rows) else None,
+            "items": rows[args.offset:end],
+        }
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
 class QuestionInput(BaseModel):
     question: str = Field(min_length=1, max_length=4000, description="要问清楚的问题")
     kind: Literal["blocking", "advisory"] = Field(
         default="advisory", description="blocking 阻塞生成 / advisory 建议"
     )
     target: dict[str, Any] = Field(
-        default_factory=dict, description="指向的画布元素：kind / id / name"
+        default_factory=dict,
+        description=(
+            "指明画布类别 kind、元素 id 或 name、待落实字段 field。"
+            "例如 objects 的 Order.amount 用 name=Order、field=amount，"
+            "主键用 key_attribute，枚举用 status.enum，规则用 rules 和 statement。"
+        ),
     )
     options: list[str] = Field(default_factory=list, description="候选答案，前端可点选")
     suggestion: str = Field(default="", description="助手建议答案")
@@ -262,15 +331,16 @@ class RaiseQuestionsInput(BaseModel):
 class RaiseQuestionsTool(PydanticTool):
     name = "raise_questions"
     description = (
-        "把需要跨回合追踪的澄清问题登记到账本；同一问题按归一化文本与目标去重。"
-        "必须停下来等人回答的用 AskUserQuestion，不要用这个工具。"
+        "登记需要追踪的新问题，按归一化问题文本、级别和目标去重。"
+        "重复登记会重新打开已回答的问题并清除答案，仅在用户明确更正时这样做。"
+        "找回问题和候选请用 get_exploration_questions。需要用户决定时另行提问。"
     )
     input_model = RaiseQuestionsInput
     policy = tool_policy(
         "raise_questions",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -304,13 +374,16 @@ class ResolveQuestionsInput(BaseModel):
 
 class ResolveQuestionsTool(PydanticTool):
     name = "resolve_questions"
-    description = "回答账本里的澄清问题并销账；答案必须具体，不能写「已确认」这类空话。"
+    description = (
+        "按原问题 ID 记录用户的明确决定，保留金额、比较符和单位。"
+        "记录答案不会自动修改画布。需要落实时继续核对目标字段和适用规则。"
+    )
     input_model = ResolveQuestionsInput
     policy = tool_policy(
         "resolve_questions",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -355,8 +428,8 @@ class GenerateDocumentTool(PydanticTool):
     policy = tool_policy(
         "generate_document",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -390,8 +463,8 @@ class ShowDiagramTool(PydanticTool):
     policy = tool_policy(
         "show_diagram",
         "leaf",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -418,14 +491,14 @@ class GenerateDraftTool(PydanticTool):
     name = "generate_draft"
     description = (
         "把当前业务画布确定性转换为草稿留档，准备写入绑定的本体编辑中草稿版本。"
-        "要求质量门全部通过且需求文档未过期。生成后需要调用应用接口或由用户在需求文档视图里审阅后点击应用。"
+        "质量门通过并确认文档版本后生成。使用 get_draft_detail 审阅明细，生成不会自动应用。"
     )
     input_model = GenerateDraftInput
     policy = tool_policy(
         "generate_draft",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -440,6 +513,8 @@ class GenerateDraftTool(PydanticTool):
         payload = {
             "draft_id": item.id,
             "version": item.version,
+            "document_id": item.document_id,
+            "stale": item.stale,
             "created_count": item.created_count,
             "skipped_count": item.skipped_count,
             "warning_count": item.warning_count,
@@ -450,11 +525,79 @@ class GenerateDraftTool(PydanticTool):
 
 
 # ---------------------------------------------------------------------------
+class GetDraftDetailInput(BaseModel):
+    draft_id: UUID = Field(description="生成草稿回执中的 draft_id")
+    section: Literal["created_items", "skipped_items", "warnings", "conflicts"] = Field(
+        default="created_items", description="查看新增候选、跳过项、警告或冲突",
+    )
+    offset: int = Field(default=0, ge=0, description="分页偏移")
+    limit: int = Field(default=30, ge=1, le=100, description="每页条数")
+
+
+class GetDraftDetailTool(PydanticTool):
+    name = "get_draft_detail"
+    description = (
+        "分页审阅当前画布的草稿，核对状态、画布是否过期和各类计数。"
+        "只有 created_items 的 target_id 可用于选择，dependency_ids 是直接依赖，"
+        "不能自行扩大用户选择。冲突为生成时的记录，应用前仍会重新检查。"
+    )
+    input_model = GetDraftDetailInput
+    policy = tool_policy(
+        "get_draft_detail",
+        "leaf",
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
+        replay=ReplayPolicy.SAFE,
+    )
+
+    async def run(self, args: GetDraftDetailInput, ctx: ToolContext) -> str:
+        db = ctx.require_db()
+        context = await _read_review_context(db, ctx)
+        draft = await exploration_service.draft_detail(db, context, args.draft_id)
+        section = getattr(draft, args.section)
+        end = args.offset + args.limit
+        items = section[args.offset:end]
+        if args.section == "created_items":
+            # 仅投影转换器生成的直接引用，不返回整份快照和原始业务文档。
+            references = (
+                "object_type_id", "source_object_type_id", "target_object_type_id",
+                "target_action_id",
+            )
+            elements = {item["id"]: item for group in draft.snapshot.values() for item in group}
+            projected = []
+            for candidate in items:
+                element = elements.get(candidate["target_id"], {})
+                dependencies = [element[key] for key in references if element.get(key)]
+                projected.append({**candidate, "dependency_ids": list(dict.fromkeys(dependencies))})
+            items = projected
+        payload = {
+            "draft_id": draft.id,
+            "version": draft.version,
+            "document_id": draft.document_id,
+            "status": draft.status,
+            "stale": draft.stale,
+            "created_count": draft.created_count,
+            "skipped_count": draft.skipped_count,
+            "warning_count": draft.warning_count,
+            "conflict_count": draft.conflict_count,
+            "section": args.section,
+            "total": len(section),
+            "next_offset": end if end < len(section) else None,
+            "items": items,
+        }
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
 class ApplyDraftInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     draft_id: UUID = Field(description="要应用的草稿ID")
     selected_ids: list[str] = Field(
         default_factory=list,
-        description="要应用的元素 target_id 白名单；空列表表示全部应用",
+        description=(
+            "部分应用必须逐项传 get_draft_detail 核实的 target_id。"
+            "省略或空列表表示全选，无法确定选择时不要调用。"
+        ),
     )
     confirm: bool = Field(
         default=False,
@@ -466,15 +609,16 @@ class ApplyDraftTool(PydanticTool):
     name = "apply_draft"
     description = (
         "把指定草稿合并到绑定的本体编辑中草稿版本。此操作会修改本体模型，"
-        "必须先向用户说明新增、跳过、警告和冲突，再取得用户明确确认并通过工具审批；"
-        "只有 confirm=true 才会实际写入。应用后仍需在本体工作台试跑或发布才会生效。"
+        "必须先向用户说明新增、跳过、警告和冲突。部分应用仅筛选版本结构，仍会保存完整需求文档和画布。"
+        "取得用户明确确认并通过工具审批后才传 confirm=true。applied_ids 和 applied_count 为实际结构变更，"
+        "created_count 等为整份草稿统计。应用后仍需在本体工作台试跑或发布才会生效。"
     )
     input_model = ApplyDraftInput
     policy = tool_policy(
         "apply_draft",
         "mutation",
-        bindable_profiles=ALL_PROFILES,
-        callable_profiles=ALL_PROFILES_AND_DELEGATE,
+        bindable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         requires_approval=True,
         replay=ReplayPolicy.SAFE,
     )
@@ -496,10 +640,16 @@ class ApplyDraftTool(PydanticTool):
             args.draft_id,
             args.selected_ids or None,
         )
+        # 服务在同一事务内已核对每个所选 ID，未知 ID、依赖不全或冲突均不会返回成功。
+        applied_ids = set(args.selected_ids)
+        if not applied_ids:
+            applied_ids = {row["id"] for group in item.snapshot.values() for row in group}
         payload = {
             "status": item.status,
             "draft_id": item.id,
             "target_version_id": item.target_version_id,
+            "applied_ids": sorted(applied_ids),
+            "applied_count": len(applied_ids),
             "created_count": item.created_count,
             "skipped_count": item.skipped_count,
             "warning_count": item.warning_count,
@@ -511,6 +661,8 @@ class ApplyDraftTool(PydanticTool):
 # 上下文激活时由 runtime/turn_config.py 注入回合；不进入平台默认工具集。
 _EXPLORATION_CONTEXT_TOOLS = (
     GetCanvasElementsTool(),
+    GetExplorationQuestionsTool(),
+    GetDraftDetailTool(),
     UpsertElementsTool(),
     RemoveElementsTool(),
     RaiseQuestionsTool(),

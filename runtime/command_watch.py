@@ -32,6 +32,8 @@ from sandbox.service import (
     read_live_sandboxes,
     record_command_progress,
 )
+from session.models import TURN_ACTIVE_STATUSES
+from session.service import SessionService
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +245,23 @@ class SandboxMaintenance:
             return
         async with AsyncSessionLocal() as db:
             live = await read_live_sandboxes(db, driver.name)
+            sessions = SessionService(db)
+            verifying = set()
+            for item in inventory:
+                turn = item.label("agentos-verification-turn")
+                if not turn or item.label("agentos-verification-deployment") != tag:
+                    continue
+                try:
+                    turn_id = UUID(turn)
+                except ValueError:
+                    continue
+                execution = await sessions.get_turn_execution(turn_id)
+                # 恢复审批时，当前批次执行完才会从等待交互切回运行中。
+                if execution is not None and execution.status in TURN_ACTIVE_STATUSES:
+                    verifying.add(item.external_id)
         known = {row.external_id for row in live if row.external_id is not None}
+        # 父回合结束后，进程退出或即时销毁失败留下的副本沿用孤儿回收队列。
+        known.update(verifying)
         rows = {row.row_id: row for row in live}
         for item in inventory:
             row_label = item.label("agentos-sandbox-row")

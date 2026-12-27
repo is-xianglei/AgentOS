@@ -3,7 +3,7 @@
 实现在 harness/adapters/sandbox（cube、host），只有组装根实例化；替身在 tests/fixtures/fake_sandbox_driver.py。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
@@ -28,6 +28,8 @@ from harness.domain.tool import ShellAccess, ToolCallKey
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from harness.app.sandbox import SandboxConfig
+
 
 @dataclass(frozen=True)
 class SandboxCallScope:
@@ -41,6 +43,7 @@ class SandboxCallScope:
     tmp_root: str | None
     db: AsyncSession
     call: ToolCallKey | None
+    commit_tool_batch: Callable[[AsyncSession], Awaitable[None]]
 
 
 class SandboxDriver(Protocol):
@@ -67,12 +70,24 @@ class SandboxDriver(Protocol):
 
     # ---- 生命周期 ----
 
+    async def ensure_volume(self, volume_id: str, *, create: bool) -> None:
+        """按预分配的标识开通持久卷。恢复时传 create=False，缺失的卷不能重建为空卷。"""
+        ...
+
+    async def destroy_volume(self, volume_id: str) -> None:
+        """删除已卸载的持久卷，不存在视为成功。"""
+        ...
+
     async def create(self, spec: SandboxSpec, *, from_snapshot: str | None = None) -> SandboxRef:
         """建一台沙箱；from_snapshot 非空时从归档快照建。不自动重试。"""
         ...
 
     async def resume(self, ref: SandboxRef) -> SandboxRef:
         """恢复暂停中的沙箱并重置空闲计时，返回可用的句柄；不存在抛 SandboxGone。"""
+        ...
+
+    async def resume_workspace(self, ref: SandboxRef) -> SandboxRef:
+        """核实挂卷实例的实时状态。仅在实例不存在或已确认销毁后抛 SandboxGone。"""
         ...
 
     async def destroy(self, ref: SandboxRef) -> None:
@@ -91,8 +106,10 @@ class SandboxDriver(Protocol):
         """替换运行中沙箱的出口策略（要求 egress_update 能力）。"""
         ...
 
-    async def inventory(self, labels: Mapping[str, str]) -> list[SandboxInventoryItem]:
-        """列出带这些标签的沙箱（要求 inventory 能力）；查询失败抛错，不返回空清单。"""
+    async def inventory(
+        self, labels: Mapping[str, str], *, include_unknown: bool = False
+    ) -> list[SandboxInventoryItem]:
+        """列出带这些标签的沙箱。清理挂卷实例时包含状态未知的实例，查询失败须抛错。"""
         ...
 
     # ---- 命令：状态在沙箱里，按 command_id 幂等 ----
@@ -152,11 +169,8 @@ class SandboxDriver(Protocol):
         ...
 
 
-class SessionSandbox(Protocol):
-    """工具看到的会话沙箱门面（ToolContext.sandbox）：按一次工具调用构造，绑定会话、运行身份与本执行的网关。
-
-    第一次真正要用沙箱时才建或恢复；子代理共用父会话的沙箱，身份按自己的档位。
-    """
+class DiskSandbox(Protocol):
+    """文件和命令工具的最小接口。开发工作区不提供后台命令、对账和技能安装。"""
 
     async def run_command(
         self,
@@ -168,23 +182,7 @@ class SessionSandbox(Protocol):
         stdin: bytes | None = None,
         env: Mapping[str, str] | None = None,
     ) -> CommandView:
-        """启动命令：background 为 False 时在等待窗口内同步等结果，超窗转后台；命令 ID 由本次调用的账本键推导。"""
-        ...
-
-    async def command_output(
-        self, command_id: UUID, *, offset: OutputCursor | None, wait_seconds: int
-    ) -> CommandView:
-        """命令的输出：offset 为 None 时给两个流的尾部，否则给从 offset 起的增量；最多等 wait_seconds 秒。"""
-        ...
-
-    async def stop_command(self, command_id: UUID) -> CommandView:
-        ...
-
-    async def list_commands(self) -> list[CommandView]:
-        ...
-
-    async def inspect_call(self) -> CommandView | None:
-        """对账用（只读）：本次调用推导出的命令现状；账本里没有这条命令时为 None。"""
+        """执行命令，开发工作区仅接受前台模式。"""
         ...
 
     async def read_file(self, path: str) -> bytes:
@@ -202,6 +200,30 @@ class SessionSandbox(Protocol):
         self, argv: Sequence[str], *, cwd: str | None = None
     ) -> ExecResult:
         """以本次调用的运行身份前台执行一个短命令（Glob、Grep），受短调用期限约束，不进命令账本。"""
+        ...
+
+
+class SessionSandbox(DiskSandbox, Protocol):
+    """会话沙箱按调用绑定身份和网关。普通命令超出等待窗口可转后台，命令 ID 由账本键推导。"""
+
+    async def development_resources(self) -> tuple[SandboxDriver, SandboxConfig]:
+        """主线在提交调用意图后取得开发工作区的驱动与配置，不创建会话沙箱。"""
+        ...
+
+    async def command_output(
+        self, command_id: UUID, *, offset: OutputCursor | None, wait_seconds: int
+    ) -> CommandView:
+        """命令的输出：offset 为 None 时给两个流的尾部，否则给从 offset 起的增量；最多等 wait_seconds 秒。"""
+        ...
+
+    async def stop_command(self, command_id: UUID) -> CommandView:
+        ...
+
+    async def list_commands(self) -> list[CommandView]:
+        ...
+
+    async def inspect_call(self) -> CommandView | None:
+        """对账用（只读）：本次调用推导出的命令现状；账本里没有这条命令时为 None。"""
         ...
 
     async def ensure_skill(self, name: str, files: Mapping[str, bytes]) -> str:

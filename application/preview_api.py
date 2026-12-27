@@ -2,6 +2,7 @@
 
 import html
 from datetime import datetime
+from pathlib import Path as FilePath
 from typing import Annotated
 from uuid import UUID
 
@@ -13,6 +14,10 @@ from application import preview
 from core.responses import ApiResponse, ok
 
 router = APIRouter()
+
+# 在响应层适配已构建和已发布的页面，不改变原始制品和预览地址。
+_SCROLL_SCRIPT = FilePath(__file__).with_name("preview_scroll.js").read_bytes()
+_SELECTION_SCRIPT = FilePath(__file__).with_name("preview_selection.js").read_bytes()
 
 
 class PreviewUrlResponse(BaseModel):
@@ -85,13 +90,22 @@ async def get_preview_file(
                 preview_root = f'{entrypoint_url.rpartition("/")[0]}/'
                 base_element = f'<base href="{html.escape(preview_root, quote=True)}">'.encode()
                 content = content[: close + 1] + base_element + content[close + 1 :]
+    if file.content_type == "text/html" and request.headers.get("sec-fetch-dest") == "iframe":
+        end = content.lower().rfind(b"</body>")
+        if end < 0:
+            end = len(content)
+        scripts = b"<script>" + _SCROLL_SCRIPT + b"</script>"
+        if not artifact.published:
+            scripts += b"<script>" + _SELECTION_SCRIPT + b"</script>"
+        content = content[:end] + scripts + content[end:]
     return Response(
         content=content,
         media_type=file.content_type,
         headers={
             "Access-Control-Allow-Origin": "*",
             "Cache-Control": "private, no-store",
-            "Content-Security-Policy": "sandbox allow-scripts",
+            # 与宿主 iframe 同步放行 submit 事件，禁止原生表单向任何地址发送数据。
+            "Content-Security-Policy": "sandbox allow-scripts allow-forms; form-action 'none'",
             "Cross-Origin-Resource-Policy": "cross-origin",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",

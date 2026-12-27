@@ -139,7 +139,7 @@ class MemoryJobRepository:
         session_id: UUID,
         since: datetime,
     ) -> bool:
-        """判断 Session 在指定时间后是否已有成功提取。"""
+        """判断本次整理周期内，此会话是否已成功提取过记忆。"""
         stmt = (
             select(MemoryJobRecord.id)
             .where(

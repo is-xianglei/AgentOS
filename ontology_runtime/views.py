@@ -105,6 +105,32 @@ def log_view(
 def firing_view(
     record: OntologySentinelFiringRecord, release_numbers: Mapping[UUID, str]
 ) -> dict[str, Any]:
+    # 历史触发记录包含完整的 webhook 请求和驱动异常，工作区只读成员只能看到执行摘要。
+    results = []
+    for item in record.action_results or []:
+        effects = []
+        for effect in item.get("effects") or []:
+            effects.append({"type": effect.get("type"), "status": effect.get("status")})
+        validation = []
+        if "missing_action" in (item.get("validation_errors") or []):
+            validation.append("missing_action")
+        elif item.get("validation_errors"):
+            validation.append("validation_failed")
+        result = {
+            "action_id": item.get("action_id"),
+            "log_id": item.get("log_id"),
+            "status": item.get("status"),
+            "target_instance_id": item.get("target_instance_id"),
+            "edge": item.get("edge"),
+            "match_key": item.get("match_key"),
+            "effects": effects,
+            "error_message": "动作执行失败" if item.get("error_message") else None,
+            "validation_errors": validation,
+        }
+        results.append(result)
+    error = None
+    if record.error:
+        error = "级联深度超过限制" if record.status == "skipped" else "哨兵评估失败"
     return {
         "id": record.id,
         "sentinel_id": str(record.sentinel_id),
@@ -115,8 +141,8 @@ def firing_view(
         "matches": list(record.matches or []),
         "entered": list(record.entered or []),
         "left": list(record.left_keys or []),
-        "action_results": list(record.action_results or []),
-        "error": record.error,
+        "action_results": results,
+        "error": error,
         "duration_ms": record.duration_ms,
         "ontology_version": release_numbers.get(record.release_id)
         if record.release_id is not None

@@ -90,12 +90,7 @@ class MemoryJobService:
             turn.user_id,
         )
         prompt_version = settings.memory_extractor_prompt_version
-        mode = MemoryRolloutService.extraction_mode()
         idempotency_key = f"extract:{session.id}:{turn.id}:{prompt_version}"
-        if mode == "shadow":
-            # 有意偏离文档 §9.1 的幂等键格式：shadow Job 只记录对比摘要、不写 Memory 数据，
-            # 追加后缀使灰度切换窗口内同一 Turn 的 active 提取不被 shadow 记录挡住而丢失。
-            idempotency_key = f"{idempotency_key}:shadow"
 
         # 入队即冻结实际生效的模型:工作区配置了模型服务时用其模型并记下 provider,
         # 否则回落到 .env 的场景模型。解析不出会抛中文 AgentException,
@@ -107,7 +102,7 @@ class MemoryJobService:
             turn.user_id,
             scenario="memory_extractor",
         )
-        payload: dict[str, str] = {"mode": mode}
+        payload: dict[str, str] = {}
         if provider is not None:
             model = provider.model_name
             payload["model_provider_id"] = str(provider.provider_id)
@@ -162,6 +157,7 @@ class MemoryJobService:
             space.workspace_id,
             space.user_id,
             space.id,
+            for_dream=True,
         )
         if active_count < settings.memory_dream_min_items:
             return None
@@ -281,49 +277,15 @@ class MemoryJobService:
 
     async def finish_extraction(
         self,
-        job_id: UUID,
+        source: ExtractionSource,
         worker_id: str,
         result: MemoryExtractionResult,
         *,
-        mode: str,
         env_model: EnvModel,
     ) -> MemoryApplyResult:
         """应用提取结果、推进 Dream 门控并标记成功，三者在调用方的同一事务内。"""
-        # 影子模式只记录候选数量供灰度对比，不写任何 Memory 数据。
-        if mode == "shadow":
-            job = await self.job_repo.require_owned_lease(job_id, worker_id)
-            if (job.payload or {}).get("mode") != "shadow":
-                raise MemoryExtractionFailure(
-                    "mode_changed",
-                    "影子提取模式与Job冻结配置不一致",
-                    retryable=False,
-                )
-            applied = MemoryApplyResult(
-                created_ids=(),
-                updated_ids=(),
-                unchanged_ids=(),
-                rejected_count=0,
-                catalog_version=job.base_catalog_version,
-                mode="shadow",
-            )
-            job.payload = {
-                **(job.payload or {}),
-                "result": {
-                    "candidate_count": len(result.memories),
-                    "catalog_version": job.base_catalog_version,
-                },
-            }
-            await self.job_repo.mark_succeeded(job, worker_id)
-            return applied
-
-        applied = await MemoryExtractionService(self.db).apply(job_id, worker_id, result)
-        job = await self.job_repo.require_owned_lease(job_id, worker_id)
-        if (job.payload or {}).get("mode", "active") != mode:
-            raise MemoryExtractionFailure(
-                "mode_changed",
-                "提取模式在模型执行期间发生变化",
-                retryable=False,
-            )
+        applied = await MemoryExtractionService(self.db).apply(source, worker_id, result)
+        job = await self.job_repo.require_owned_lease(source.job_id, worker_id)
         job.payload = {**(job.payload or {}), "result": applied.to_payload()}
         completed_at = datetime.now(UTC)
         await self.record_extract_success_and_maybe_enqueue_dream(
@@ -411,15 +373,14 @@ async def freeze_dream(db: AsyncSession, job_id: UUID, worker_id: str, model: st
 
 async def finish_extraction(
     db: AsyncSession,
-    job_id: UUID,
+    source: ExtractionSource,
     worker_id: str,
     result: MemoryExtractionResult,
-    mode: str,
     env_model: EnvModel,
 ) -> MemoryApplyResult:
     """应用提取结果、推进 Dream 门控并标记成功，一次提交。"""
     return await MemoryJobService(db).finish_extraction(
-        job_id, worker_id, result, mode=mode, env_model=env_model
+        source, worker_id, result, env_model=env_model
     )
 
 

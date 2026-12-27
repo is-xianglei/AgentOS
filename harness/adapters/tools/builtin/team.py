@@ -3,6 +3,8 @@
 - TeamCreate   建团队
 - TeamSpawn    派生持久队友(teammate)，派生后它在自己的激活里独立工作
 - TeamList     列成员
+- TeamDelegate 负责人按需向本轮名单提交正式分工
+- TeamWait     负责人等待本轮邮箱新交付或来信
 - SendMessage  发消息 / 广播 / 关停握手 / 计划批复(聚合于此)
 - ListMessages 列出本会话所有消息
 
@@ -15,8 +17,11 @@ import json
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from core.errors import AgentException
+from harness.domain.collaboration import Collaboration, TeamPlan
+from harness.domain.prompts.team import render_team_progress
 from harness.domain.roles.subagent import AgentType
 from harness.domain.tool import (
     LEAD_AND_TEAM,
@@ -28,7 +33,6 @@ from harness.domain.tool import (
 )
 from team.schemas import TeamMessageResponse, TeamResponse
 from team.service import TeamService
-
 
 # ----- TeamCreate -----
 
@@ -132,6 +136,18 @@ class TeamSpawnTool(PydanticTool):
 # ----- TeamList -----
 
 
+def _unassigned_team(ctx: ToolContext) -> Collaboration | None:
+    """首次分工前只读本轮冻结名单，避免临时团队误查常驻邮箱。"""
+    if ctx.team_snapshot is None:
+        return None
+    if ctx.profile != "lead" or not ctx.is_context_lead:
+        raise AgentException.message("仅当前团队的负责人可以查看本轮名单", status_code=403)
+    snapshot = ctx.team_snapshot()
+    if snapshot.phase == "lead_only":
+        return snapshot
+    return None
+
+
 class TeamListInput(BaseModel):
     pass
 
@@ -139,7 +155,7 @@ class TeamListInput(BaseModel):
 class TeamListTool(PydanticTool):
     name = "TeamList"
     description = (
-        "列出当前会话团队的所有成员(含状态、角色、子代理类型)。"
+        "查询本轮团队成员。首次分工前返回冻结名单与席位，分工后返回实际成员和状态。"
         "状态:working 正在工作或等待开工,idle 空闲等消息,shutdown 已关停。"
     )
     input_model = TeamListInput
@@ -153,11 +169,77 @@ class TeamListTool(PydanticTool):
     )
 
     async def run(self, args: TeamListInput, ctx: ToolContext) -> str:
+        snapshot = _unassigned_team(ctx)
+        if snapshot is not None:
+            roster = []
+            for seat, member in enumerate(snapshot.members, 1):
+                entry = {
+                    "seat": seat,
+                    "agent_id": str(member.agent_id),
+                    "name": member.name,
+                    "role": member.role,
+                    "status": member.status,
+                }
+                roster.append(entry)
+            return json.dumps(roster, ensure_ascii=False)
         team = TeamService(ctx.require_db())
-        members = await team.member_responses(await team.list_members(ctx.session_id))
+        members = await team.member_responses(await team.list_members(ctx.session_id, call=ctx.call))
         return json.dumps(
             [member.model_dump(mode="json") for member in members], ensure_ascii=False
         )
+
+
+class TeamDelegateTool(PydanticTool):
+    """只有当前 Team 的负责人能把分工交给本轮 Mailbox 执行。"""
+
+    name = "TeamDelegate"
+    description = (
+        "需要协作时，按名单席位通过 Mailbox 异步派发任务。投递后继续自己的工作，"
+        "可多次调用以追加任务。每批每个席位最多一项，忙碌成员用 SendMessage 补充说明。"
+        "work 为执行任务，需要独立复核时可安排 review。"
+        "仅当用户要求修改且委派了修改任务时设 requires_changes 为 true。"
+        "单独审查填 false，应用草稿由负责人统一保存。"
+    )
+    input_model = TeamPlan
+    policy = tool_policy(
+        "TeamDelegate",
+        "orchestration",
+        bindable_profiles=frozenset({"lead"}),
+        callable_profiles=frozenset({"lead"}),
+        replay=ReplayPolicy.NEVER,
+    )
+
+    async def run(self, args: TeamPlan, ctx: ToolContext) -> str:
+        if ctx.profile != "lead" or not ctx.is_context_lead or ctx.team_delegate is None:
+            raise AgentException.message("仅当前团队的负责人可以派发分工", status_code=403)
+        return await ctx.team_delegate(args)
+
+
+class TeamWaitInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TeamWaitTool(PydanticTool):
+    """仅允许当前团队负责人等待本轮成员的邮箱回信。"""
+
+    name = "TeamWait"
+    description = (
+        "没有其他工作可做、仍需成员结果时，等待本轮 Mailbox 的新交付或来信。"
+        "返回时可能仍有成员在工作，根据新进展决定下一步。"
+    )
+    input_model = TeamWaitInput
+    policy = tool_policy(
+        "TeamWait",
+        "orchestration",
+        bindable_profiles=frozenset({"lead"}),
+        callable_profiles=frozenset({"lead"}),
+        replay=ReplayPolicy.NEVER,
+    )
+
+    async def run(self, args: TeamWaitInput, ctx: ToolContext) -> str:
+        if ctx.profile != "lead" or not ctx.is_context_lead or ctx.team_wait is None:
+            raise AgentException.message("仅当前团队的负责人可以等待成员回信", status_code=403)
+        return await ctx.team_wait()
 
 
 # ----- SendMessage(聚合:普通消息 / 广播 / 关停握手 / 计划批复) -----
@@ -171,7 +253,7 @@ _MessageType = Literal[
 
 
 class SendMessageInput(BaseModel):
-    sender: str = Field(description="兼容字段,系统使用当前运行身份作为发送方,忽略调用方提交的值")
+    sender: str = Field(default="", description="兼容字段,系统使用当前运行身份作为发送方,忽略调用方提交的值")
     recipient: str = Field(
         description='接收方名称:队友名或 lead;特殊值 "*" 表示广播给除自己外的全体队友'
     )
@@ -205,7 +287,7 @@ class SendMessageTool(PydanticTool):
         "- 关停握手:lead 发 type=shutdown_request;队友用 type=shutdown_response 回应,"
         "带上 request_id 与 approve,同意后它会在本周期结束后关停。\n"
         "- 计划批复:type=plan_approval_response。\n"
-        "发给你的消息会自动出现在你的对话里,不需要主动读取;查看全会话消息流用 ListMessages。"
+        "发给你的消息会自动出现在你的对话里,不需要主动读取;用 ListMessages 查看当前团队可见的邮件。"
     )
     input_model = SendMessageInput
     # 团队消息只允许专门的 teammate 上下文或主编排者使用。
@@ -226,6 +308,7 @@ class SendMessageTool(PydanticTool):
             message_type=args.type,
             request_id=args.request_id,
             approve=args.approve,
+            call=ctx.call,
         )
         if args.recipient == "*":
             data: Any = {"delivered": len(delivery.messages)}
@@ -240,14 +323,18 @@ class SendMessageTool(PydanticTool):
 
 
 class ListMessagesInput(BaseModel):
-    pass
+    previous_task: bool = Field(
+        default=False,
+        description="负责人查询同一上下文上次用户任务的协作实绩时设为 true，不派发新任务。",
+    )
 
 
 class ListMessagesTool(PydanticTool):
     name = "ListMessages"
     description = (
-        "列出当前会话的全部团队消息(不区分收件人、不改读取状态),用于审视整个协作消息流;"
+        "列出当前团队可见的邮件(不区分收件人、不改读取状态),用于审视整个协作消息流;"
         "发给你的新消息会自动出现在对话里。"
+        "负责人可用 previous_task=true 查询上次任务的实际参与情况、进度和验收结论。"
     )
     input_model = ListMessagesInput
     # 团队消息只允许专门的 teammate 上下文或主编排者使用。
@@ -260,7 +347,15 @@ class ListMessagesTool(PydanticTool):
     )
 
     async def run(self, args: ListMessagesInput, ctx: ToolContext) -> str:
-        messages = await TeamService(ctx.require_db()).list_messages(ctx.session_id)
+        if args.previous_task:
+            if ctx.profile != "lead" or not ctx.is_context_lead or ctx.turn_id is None:
+                raise AgentException.message("仅当前团队的负责人可以查看上次分工", status_code=403)
+            team = TeamService(ctx.require_db())
+            previous = await team.previous_collaboration(ctx.session_id, ctx.turn_id)
+            return render_team_progress(previous)
+        if _unassigned_team(ctx) is not None:
+            return "[]"
+        messages = await TeamService(ctx.require_db()).list_messages(ctx.session_id, call=ctx.call)
         items = [
             TeamMessageResponse.model_validate(message).model_dump(mode="json")
             for message in messages

@@ -113,12 +113,29 @@ class SubAgentRunRepository:
         )
         if tool_use_ids is not None:
             stmt = stmt.where(SubAgentRunRecord.tool_use_id.in_(list(tool_use_ids)))
-        return list(await self.db.scalars(stmt.order_by(SubAgentRunRecord.sequence)))
+        # 子运行收尾用 CAS 更新，父调用可能在同一事务里立即读取报告。
+        stmt = stmt.order_by(SubAgentRunRecord.sequence).execution_options(populate_existing=True)
+        return list(await self.db.scalars(stmt))
 
     async def list_by_session(self, session_id: UUID) -> list[SubAgentRunRecord]:
         stmt = (
             select(SubAgentRunRecord)
             .where(SubAgentRunRecord.session_id == session_id)
+            .order_by(SubAgentRunRecord.sequence)
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def list_workflow_runs(
+        self, session_id: UUID, turn_ids: Sequence[UUID],
+    ) -> list[SubAgentRunRecord]:
+        """只读取指定轮次由 Workflow 编排器发起的成员步骤。"""
+        stmt = (
+            select(SubAgentRunRecord)
+            .where(
+                SubAgentRunRecord.session_id == session_id,
+                SubAgentRunRecord.run_id.in_(turn_ids),
+                SubAgentRunRecord.caller_key == "workflow",
+            )
             .order_by(SubAgentRunRecord.sequence)
         )
         return list(await self.db.scalars(stmt))

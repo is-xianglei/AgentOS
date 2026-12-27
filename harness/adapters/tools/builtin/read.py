@@ -32,13 +32,15 @@ class ReadTool(PydanticTool):
     )
 
     async def run(self, args: ReadInput, ctx: ToolContext) -> str:
-        sandbox = ctx.require_sandbox()
+        sandbox = ctx.require_disk()
         try:
             data = await sandbox.read_file(args.file_path)
         except SandboxFileNotFound as exc:
+            if ctx.disk is not None:
+                raise
             raise AgentException.message(exc.message) from exc
         except SandboxError as exc:
-            return sandbox_error_text(exc)
+            return sandbox_error_text(exc, ctx)
         lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
         offset = (args.offset or 1) - 1
         limit = args.limit or len(lines)

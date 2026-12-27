@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.errors import AgentException
+from ontology.sentinels import action_rule_error
 from ontology.service import OntologyService
 from ontology.snapshot import element_fingerprint, find_element
 
@@ -245,6 +246,10 @@ def compatible_definition(
             issue(link_id, "关系端点已变化或未声明两端的对象权限")
 
     for action in declaration.actions:
+        active = find_element(current, "actions", str(action.action_id))
+        if active and (message := action_rule_error(active)):
+            issue(action.action_id, message, "rules")
+            continue
         if _action_matches(action.action_id, pinned, current):
             allowed.actions.append(action)
         else:

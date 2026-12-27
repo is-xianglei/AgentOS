@@ -2,10 +2,23 @@
 
 from collections.abc import Sequence
 from datetime import datetime
+from itertools import batched
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Numeric, Select, Text, case, delete, func, or_, select, update
+from sqlalchemy import (
+    Numeric,
+    Select,
+    Text,
+    case,
+    delete,
+    func,
+    literal,
+    or_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +31,7 @@ from ontology_runtime.models import (
     OntologyMappingSourceRecord,
     OntologyNotificationRecord,
     OntologyObjectInstanceRecord,
+    OntologySentinelCdcRecord,
     OntologySentinelEventRecord,
     OntologySentinelFiringRecord,
     OntologySentinelMatchRecord,
@@ -28,6 +42,7 @@ from ontology_runtime.models import (
 from ontology_runtime.queries import Metric, RelationScope, SortField
 
 PURGE_ORDER = (
+    OntologySentinelCdcRecord,
     OntologyNotificationRecord,
     OntologyActionLogRecord,
     OntologySentinelFiringRecord,
@@ -48,6 +63,106 @@ PURGE_ORDER = (
 class OntologyRuntimeRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    # -------------------------------------------------------------- 哨兵变化执行链
+
+    async def insert_cdc(self, values: dict[str, Any]) -> bool:
+        model = OntologySentinelCdcRecord
+        stmt = pg_insert(model).values(**values).on_conflict_do_nothing().returning(model.id)
+        return await self.db.scalar(stmt) is not None
+
+    async def due_cdc(
+        self, now: datetime, limit: int
+    ) -> list[OntologySentinelCdcRecord]:
+        model = OntologySentinelCdcRecord
+        stmt = (
+            select(model)
+            .where(model.status.not_in(("completed", "dead")), model.available_at <= now)
+            .order_by(model.available_at, model.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def lock_cdc(
+        self,
+        event_id: UUID,
+        *,
+        statuses: tuple[str, ...] = (),
+        lease_id: UUID | None = None,
+        ontology_id: UUID | None = None,
+        release_id: UUID | None = None,
+    ) -> OntologySentinelCdcRecord | None:
+        model = OntologySentinelCdcRecord
+        stmt = select(model).where(model.id == event_id)
+        if statuses:
+            stmt = stmt.where(model.status.in_(statuses))
+        if lease_id is not None:
+            stmt = stmt.where(model.lease_id == lease_id)
+        if ontology_id is not None:
+            stmt = stmt.where(model.ontology_id == ontology_id)
+        if release_id is not None:
+            stmt = stmt.where(model.release_id == release_id)
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return await self.db.scalar(stmt)
+
+    async def cdc_counts(
+        self, ontology_id: UUID, release_id: UUID, cutoff: datetime
+    ) -> tuple[dict[str, int], int, int]:
+        model = OntologySentinelCdcRecord
+        stmt = (
+            select(
+                model.status,
+                func.count(),
+                func.count(model.last_error),
+                func.count().filter(model.available_at < cutoff),
+            )
+            .where(model.ontology_id == ontology_id, model.release_id == release_id)
+            .group_by(model.status)
+        )
+        totals: dict[str, int] = {}
+        warnings = overdue = 0
+        for status, count, errors, late in await self.db.execute(stmt):
+            totals[status] = count
+            if status == "completed":
+                warnings = errors
+            elif status != "dead":
+                overdue += late
+        return totals, warnings, overdue
+
+    async def prune_completed_cdc(self, before: datetime) -> None:
+        """只清理已完成任务。保留事件 ID 和唯一键，防止历史消息被再次当作新事件。"""
+        model = OntologySentinelCdcRecord
+        stmt = (
+            update(model)
+            .where(
+                model.is_deleted.is_(False),
+                model.status == "completed",
+                model.updated_at < before,
+            )
+            .values(is_deleted=True, deleted_at=func.now(), payload={}, last_error=None)
+            .execution_options(synchronize_session=False)
+        )
+        await self.db.execute(stmt)
+
+    async def cdc_errors(
+        self, ontology_id: UUID, release_id: UUID, *, dead_only: bool
+    ) -> list[OntologySentinelCdcRecord]:
+        model = OntologySentinelCdcRecord
+        stmt = (
+            select(model)
+            .where(
+                model.ontology_id == ontology_id,
+                model.release_id == release_id,
+                model.last_error.is_not(None),
+            )
+            .order_by(model.updated_at.desc(), model.id.desc())
+            .limit(20)
+        )
+        if dead_only:
+            stmt = stmt.where(model.status == "dead")
+        return list(await self.db.scalars(stmt))
 
     # -------------------------------------------------------------- 实例
 
@@ -150,6 +265,8 @@ class OntologyRuntimeRepository:
         type_id: str,
         *,
         keyword: str | None,
+        instance_id: str | None = None,
+        external_id: str | None = None,
         filters: dict[str, list[Any]],
         source: str | None,
         computed_names: set[str],
@@ -162,15 +279,20 @@ class OntologyRuntimeRepository:
         )
         if source:
             stmt = stmt.where(model.source == source)
+        if instance_id is not None:
+            stmt = stmt.where(model.instance_key == instance_id)
         if keyword:
-            pattern = f"%{keyword}%"
             stmt = stmt.where(
                 or_(
-                    model.instance_key.ilike(pattern),
-                    model.primary_key_value.ilike(pattern),
-                    func.cast(model.properties, Text()).ilike(pattern),
+                    model.instance_key.icontains(keyword, autoescape=True),
+                    model.primary_key_value.icontains(keyword, autoescape=True),
+                    model.external_id.icontains(keyword, autoescape=True),
+                    model.properties.cast(Text()).icontains(keyword, autoescape=True),
+                    model.computed.cast(Text()).icontains(keyword, autoescape=True),
                 )
             )
+        if external_id is not None:
+            stmt = stmt.where(model.external_id == external_id)
         for name, values in filters.items():
             column = model.computed if name in computed_names else model.properties
             options = [column.contains({name: value}) for value in values if value is not None]
@@ -246,6 +368,8 @@ class OntologyRuntimeRepository:
         *,
         keyword: str | None,
         filters: dict[str, list[Any]],
+        source_label: tuple[Sequence[str], str | None],
+        target_label: tuple[Sequence[str], str | None],
     ) -> Select[tuple[OntologyLinkInstanceRecord]]:
         model = OntologyLinkInstanceRecord
         stmt = select(model).where(
@@ -254,17 +378,53 @@ class OntologyRuntimeRepository:
             model.link_type_id == type_id,
         )
         if keyword:
-            pattern = f"%{keyword}%"
+            instance = OntologyObjectInstanceRecord
+            endpoint_matches = []
+            endpoints = (
+                (model.source_instance_id, source_label),
+                (model.target_instance_id, target_label),
+            )
+            for endpoint, (fields, primary) in endpoints:
+                values = [
+                    case(
+                        (
+                            func.jsonb_typeof(instance.properties[name]) == "string",
+                            func.nullif(instance.properties[name].astext, ""),
+                        )
+                    )
+                    for name in fields
+                ]
+                if primary:
+                    values.append(func.nullif(instance.properties[primary].astext, ""))
+                label = (
+                    func.coalesce(*values, instance.primary_key_value).cast(Text())
+                    if values
+                    else instance.primary_key_value
+                )
+                endpoint_matches.append(
+                    select(instance.id)
+                    .where(
+                        instance.id == endpoint,
+                        instance.ontology_id == ontology_id,
+                        instance.release_id == release_id,
+                        instance.is_deleted.is_(False),
+                        label.icontains(keyword, autoescape=True),
+                    )
+                    .exists()
+                )
             stmt = stmt.where(
                 or_(
-                    model.link_key.ilike(pattern),
-                    func.cast(model.properties, Text()).ilike(pattern),
+                    model.link_key.icontains(keyword, autoescape=True),
+                    model.properties.cast(Text()).icontains(keyword, autoescape=True),
+                    *endpoint_matches,
                 )
             )
         for name, values in filters.items():
             options = [
                 model.properties.contains({name: value}) for value in values if value is not None
             ]
+            if any(value is None for value in values):
+                options.append(model.properties[name].astext.is_(None))
             if options:
                 stmt = stmt.where(or_(*options))
         return stmt
@@ -308,6 +468,22 @@ class OntologyRuntimeRepository:
             select(model)
             .where(model.source_instance_id == instance_id, model.link_type_id == link_type_id)
             .order_by(model.link_key)
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def links_for_instance(
+        self, ontology_id: UUID, release_id: UUID, instance_id: UUID, limit: int
+    ) -> list[OntologyLinkInstanceRecord]:
+        model = OntologyLinkInstanceRecord
+        stmt = (
+            select(model)
+            .where(
+                model.ontology_id == ontology_id,
+                model.release_id == release_id,
+                or_(model.source_instance_id == instance_id, model.target_instance_id == instance_id),
+            )
+            .order_by(model.link_key)
+            .limit(limit)
         )
         return list(await self.db.scalars(stmt))
 
@@ -517,6 +693,25 @@ class OntologyRuntimeRepository:
             stmt = stmt.where(OntologyDynamicSentinelRecord.bound_release_id == release_id)
         return list(await self.db.scalars(stmt.order_by(OntologyDynamicSentinelRecord.id)))
 
+    async def scheduled_dynamic_sentinels(
+        self, release_ids: Sequence[UUID]
+    ) -> list[OntologyDynamicSentinelRecord]:
+        """按当前发布批量读取待检查的动态哨兵，避免每个本体单独查询。"""
+        model = OntologyDynamicSentinelRecord
+        stmt = select(model).where(
+            model.enabled.is_(True),
+            model.retired_at.is_(None),
+            or_(
+                model.definition["on_schedule"].as_string() == "true",
+                model.definition["trigger_mode"].as_string() == "on_pattern",
+            ),
+        )
+        records = []
+        for batch in batched(release_ids, 1000):
+            query = stmt.where(model.bound_release_id.in_(batch)).order_by(model.id)
+            records.extend(await self.db.scalars(query))
+        return records
+
     async def dynamic_sentinel(
         self, ontology_id: UUID, sentinel_id: str, *, for_update: bool = False
     ) -> OntologyDynamicSentinelRecord | None:
@@ -567,7 +762,7 @@ class OntologyRuntimeRepository:
         self, ontology_id: UUID, release_id: UUID | None, *, history: bool, limit: int
     ) -> list[OntologyNotificationRecord]:
         model = OntologyNotificationRecord
-        stmt = select(model).where(model.ontology_id == ontology_id)
+        stmt = select(model).where(model.ontology_id == ontology_id, model.is_deleted.is_(False))
         if not history:
             stmt = stmt.where(model.release_id == release_id)
         return list(
@@ -610,6 +805,24 @@ class OntologyRuntimeRepository:
 
     # -------------------------------------------------------------- 动作日志
 
+    def _action_log_query(
+        self,
+        ontology_id: UUID,
+        *,
+        release_id: UUID | None,
+        action_id: str | None,
+        status: str | None,
+    ) -> Select[tuple[OntologyActionLogRecord]]:
+        model = OntologyActionLogRecord
+        stmt = select(model).where(model.ontology_id == ontology_id)
+        if release_id is not None:
+            stmt = stmt.where(model.release_id == release_id)
+        if action_id is not None:
+            stmt = stmt.where(model.action_id == action_id)
+        if status is not None:
+            stmt = stmt.where(model.status == status)
+        return stmt
+
     async def action_logs(
         self,
         ontology_id: UUID,
@@ -618,17 +831,29 @@ class OntologyRuntimeRepository:
         status: str | None = None,
         limit: int,
     ) -> list[OntologyActionLogRecord]:
-        stmt = select(OntologyActionLogRecord).where(
-            OntologyActionLogRecord.ontology_id == ontology_id
+        stmt = self._action_log_query(
+            ontology_id, release_id=release_id, action_id=None, status=status
         )
-        if release_id is not None:
-            stmt = stmt.where(OntologyActionLogRecord.release_id == release_id)
-        if status is not None:
-            stmt = stmt.where(OntologyActionLogRecord.status == status)
         stmt = stmt.order_by(
             OntologyActionLogRecord.executed_at.desc(), OntologyActionLogRecord.id.desc()
         )
         return list(await self.db.scalars(stmt.limit(limit)))
+
+    async def action_logs_page(
+        self,
+        ontology_id: UUID,
+        *,
+        release_id: UUID | None,
+        action_id: str | None,
+        status: str | None,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[OntologyActionLogRecord], int]:
+        stmt = self._action_log_query(
+            ontology_id, release_id=release_id, action_id=action_id, status=status
+        )
+        order = (OntologyActionLogRecord.executed_at.desc(), OntologyActionLogRecord.id.desc())
+        return await self.page(stmt, order, offset, limit)
 
     async def action_log(
         self, ontology_id: UUID, log_id: UUID, *, for_update: bool = False
@@ -664,6 +889,39 @@ class OntologyRuntimeRepository:
         )
         return [(str(row[0]), str(row[1]), int(row[2])) for row in await self.db.execute(stmt)]
 
+    async def approval_days(
+        self, ontology_id: UUID, release_id: UUID, start: datetime, end: datetime
+    ) -> list[tuple[str, str, int]]:
+        """队列进入按发起时间，离开按裁决时间，窗口前未结案的请求计入首日。"""
+        model = OntologyActionLogRecord
+        scoped = (
+            model.ontology_id == ontology_id,
+            model.release_id == release_id,
+            model.dry_run.is_(False),
+            model.is_deleted.is_(False),
+        )
+        decided_status = model.status.in_(("approved", "rejected"))
+        open_day = func.to_char(
+            func.timezone("UTC", func.greatest(model.executed_at, start)), "YYYY-MM-DD"
+        )
+        opened = (
+            select(open_day, literal("opened"), func.count())
+            .where(
+                *scoped,
+                model.executed_at < end,
+                or_(model.status == "pending", decided_status & (model.decided_at >= start)),
+            )
+            .group_by(open_day)
+        )
+        decided_day = func.to_char(func.timezone("UTC", model.decided_at), "YYYY-MM-DD")
+        decided = (
+            select(decided_day, model.status, func.count())
+            .where(*scoped, decided_status, model.decided_at >= start, model.decided_at < end)
+            .group_by(decided_day, model.status)
+        )
+        stmt = union_all(opened, decided)
+        return [(str(row[0]), str(row[1]), int(row[2])) for row in await self.db.execute(stmt)]
+
     async def decided_logs(
         self, ontology_id: UUID, release_id: UUID, limit: int
     ) -> list[OntologyActionLogRecord]:
@@ -673,6 +931,8 @@ class OntologyRuntimeRepository:
                 OntologyActionLogRecord.ontology_id == ontology_id,
                 OntologyActionLogRecord.release_id == release_id,
                 OntologyActionLogRecord.status.in_(("approved", "rejected")),
+                OntologyActionLogRecord.dry_run.is_(False),
+                OntologyActionLogRecord.decided_at.is_not(None),
             )
             .order_by(
                 OntologyActionLogRecord.decided_at.desc().nulls_last(),
@@ -680,6 +940,21 @@ class OntologyRuntimeRepository:
             )
         )
         return list(await self.db.scalars(stmt.limit(limit)))
+
+    async def decision_counts(self, ontology_id: UUID, release_id: UUID) -> dict[str, int]:
+        model = OntologyActionLogRecord
+        stmt = (
+            select(model.status, func.count())
+            .where(
+                model.ontology_id == ontology_id,
+                model.release_id == release_id,
+                model.status.in_(("approved", "rejected")),
+                model.dry_run.is_(False),
+                model.decided_at.is_not(None),
+            )
+            .group_by(model.status)
+        )
+        return {status: int(count) for status, count in await self.db.execute(stmt)}
 
     async def logs_by_action(
         self, ontology_id: UUID, release_id: UUID, per_action: int

@@ -14,21 +14,15 @@ from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
 
 from core.config import settings as app_settings
-from core.context_usage import ContextCapacity, ContextMeasurement
+from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
-from harness.adapters.models.context_capacity import (
-    cached_model_capacity,
-    is_official_endpoint,
-    measure_model_capacity,
-    openai_context_capacity,
-)
+from harness.adapters.models.context_capacity import ModelCapacityReader
 from harness.adapters.models.context_usage import (
     CountEndpointUnsupported,
     MeasureContext,
     RequestBody,
     count_with_capability_cache,
-    measure_breakdown,
     stream_with_measurements,
 )
 from harness.adapters.models.reasoning import ReasoningLevels, resolve_level
@@ -122,13 +116,14 @@ def _to_model_error(exc: OpenAIError) -> ModelCallError:
     )
 
 
-def _map_usage(usage: dict[str, Any]) -> Usage:
+def _map_usage(usage: dict[str, Any]) -> Usage | None:
     """把 OpenAI Responses 的 usage 字段映射成中立 Usage。"""
-    details = usage.get("input_tokens_details") or {}
-    return Usage(
-        input_tokens=int(usage.get("input_tokens", 0) or 0),
-        output_tokens=int(usage.get("output_tokens", 0) or 0),
-        cache_read_input_tokens=int(details.get("cached_tokens", 0) or 0),
+    details = usage.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    return Usage.from_counts(
+        input_tokens=usage.get("input_tokens"),
+        output_tokens=usage.get("output_tokens"),
+        cache_read_input_tokens=cached,
     )
 
 
@@ -750,6 +745,7 @@ class OpenAIClient(ModelClient):
         self.model = model
         self.api_key = api_key or app_settings.openai_api_key
         self.base_url = base_url or app_settings.openai_base_url
+        self.capacity = ModelCapacityReader("openai", (self.base_url, self.api_key))
         self.max_retries = max_retries
         self.timeout = timeout
         self.thinking_protocol = thinking_protocol
@@ -1136,11 +1132,6 @@ class OpenAIClient(ModelClient):
             request["tools"] = self._encode_response_tools(context.tools)
         return request
 
-    def cached_context_capacity(self, model_id: str) -> ContextCapacity | None:
-        if is_official_endpoint(self.base_url, "api.openai.com"):
-            return openai_context_capacity(self.base_url, model_id)
-        return cached_model_capacity((self.base_url, self.api_key), model_id)
-
     @staticmethod
     def _response_count_settings(model_id: str, reasoning: RequestBody) -> RequestBody:
         settings: RequestBody = {"model": model_id}
@@ -1153,37 +1144,37 @@ class OpenAIClient(ModelClient):
             settings["extra_body"] = extra_body
         return settings
 
-    async def _count_response_input(
-        self, client: AsyncOpenAI, model_id: str, request: RequestBody,
-    ) -> int | None:
-        async def request_count(body: RequestBody) -> int:
-            try:
-                result = await client.responses.input_tokens.count(**body)
-            except APIStatusError as exc:
-                if exc.status_code in {404, 405, 501}:
-                    raise CountEndpointUnsupported() from exc
-                raise
-            return result.input_tokens
-
-        endpoint = (self.base_url, self.api_key)
-        return await count_with_capability_cache(endpoint, model_id, request, request_count)
+    @staticmethod
+    async def _count_response_input(client: AsyncOpenAI, body: RequestBody) -> int | None:
+        try:
+            result = await client.responses.input_tokens.count(**body)
+        except APIStatusError as exc:
+            if exc.status_code in {404, 405, 501}:
+                raise CountEndpointUnsupported() from exc
+            raise
+        return getattr(result, "input_tokens", None)
 
     async def count_context_input(
         self, context: Context[None], settings: ModelSettings,
     ) -> int | None:
-        """独立统计完整的 Responses 输入，供非生成请求预览多模态用量。"""
+        """独立统计完整的 Responses 输入，供生成预算和多模态预览复用。"""
         model_id = settings.require_model_id()
         effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
         reasoning = self._responses_reasoning_kwargs(settings.effort)
         count_settings = self._response_count_settings(model_id, reasoning)
         request = {**count_settings, **self._encode_response_context(context)}
-        async with AsyncOpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key,
-            max_retries=0,
-            timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
-        ) as client:
-            return await self._count_response_input(client, model_id, request)
+
+        async def count(body: RequestBody) -> int | None:
+            async with AsyncOpenAI(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                max_retries=0,
+                timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
+            ) as client:
+                return await self._count_response_input(client, body)
+
+        endpoint = (self.base_url, self.api_key)
+        return await count_with_capability_cache(endpoint, model_id, request, count)
 
     async def stream(
         self,
@@ -1192,13 +1183,6 @@ class OpenAIClient(ModelClient):
     ) -> AsyncGenerator[ModelStreamEvent]:
         """通过 Responses API 流式调用，产出中立 ModelStreamEvent。"""
         effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
-        client = AsyncOpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key,
-            max_retries=self.max_retries,
-            timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
-        )
-
         model_id = settings.require_model_id()
         model_input = self._encode_response_context(context)
         reasoning = self._responses_reasoning_kwargs(settings.effort)
@@ -1214,42 +1198,45 @@ class OpenAIClient(ModelClient):
         }
         if self.thinking_protocol == "openai":
             request_kwargs["include"] = ["reasoning.encrypted_content"]
-        stream = self._stream_response(client, request_kwargs)
-        if settings.report_context_usage:
-            if not settings.context_length:
-                capacity = openai_context_capacity(self.base_url, model_id)
-                if capacity is not None:
-                    yield ModelStreamEvent(
-                        kind=ModelEventKind.CONTEXT_MEASUREMENT,
-                        context_measurement=ContextMeasurement(capacity=capacity),
-                    )
-            count_client = client.with_options(max_retries=0)
-            count_settings = self._response_count_settings(model_id, reasoning)
-            endpoint = (self.base_url, self.api_key)
-            count = partial(self._count_response_input, count_client, model_id)
+        async with AsyncOpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            max_retries=self.max_retries,
+            timeout=effective_timeout if effective_timeout is not None else NOT_GIVEN,
+        ) as client:
+            stream = self._stream_response(client, request_kwargs)
+            if settings.report_context_usage:
+                measurements: list[MeasureContext] = []
+                endpoint = (self.base_url, self.api_key)
+                count_client = client.with_options(max_retries=0)
+                if not settings.input_count_checked:
+                    count_settings = self._response_count_settings(model_id, reasoning)
+                    count_request = {**count_settings, **model_input}
+                    count = partial(self._count_response_input, count_client)
 
-            async def measure_input() -> ContextMeasurement | None:
-                tokens = await count({**count_settings, **model_input})
-                if tokens is None:
-                    return None
-                return ContextMeasurement(input_tokens=tokens)
+                    async def measure_input() -> ContextMeasurement | None:
+                        tokens = await count_with_capability_cache(
+                            endpoint, model_id, count_request, count,
+                        )
+                        if tokens is None:
+                            return None
+                        return ContextMeasurement(input_tokens=tokens, input_is_estimated=False)
 
-            def encode_probe(input_context: Context[None]) -> RequestBody:
-                return {**count_settings, **self._encode_response_context(input_context)}
-
-            measurements: list[MeasureContext] = [
-                measure_input,
-                partial(measure_breakdown, context, endpoint, encode_probe, count),
-            ]
-            official = is_official_endpoint(endpoint[0], "api.openai.com")
-            if not settings.context_length and not official:
-                measurements.append(partial(
-                    measure_model_capacity, endpoint, model_id, count_client.models.retrieve,
-                ))
-            stream = stream_with_measurements(stream, measurements)
-        async with aclosing(stream):
-            async for event in stream:
-                yield event
+                    measurements.append(measure_input)
+                if not settings.capacity_checked:
+                    capacity = self.capacity.cached(model_id)
+                    if capacity is not None:
+                        yield ModelStreamEvent(
+                            kind=ModelEventKind.CONTEXT_MEASUREMENT,
+                            context_measurement=ContextMeasurement(capacity=capacity),
+                        )
+                    else:
+                        measurements.append(partial(self.capacity.measure, model_id, count_client))
+                if measurements:
+                    stream = stream_with_measurements(stream, measurements)
+            async with aclosing(stream):
+                async for event in stream:
+                    yield event
 
     @staticmethod
     async def _stream_response(

@@ -18,15 +18,25 @@ Behavior = Literal["allow", "ask", "deny"]
 InteractionKind = Literal["tool_approval", "user_question", "enter_plan_mode", "exit_plan_mode"]
 _INTERACTION_KINDS: frozenset[str] = frozenset(get_args(InteractionKind))
 
-# Plan 模式下仍可调用的工具：只读探索、规划访谈、写计划和请求退出。
-# 运行时按它裁剪本轮可见工具，审核规则按它拒绝其余工具，两处必须一致。
-PLAN_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset(
+PLAN_MODE_AGENT_TYPES = frozenset({"Explore", "Plan"})
+
+# 工作区入口只由普通会话继承。业务上下文可显式注入同名工具并限定查询范围。
+APPLICATION_WORKSPACE_TOOLS = frozenset({
+    "application_catalog",
+    "application_ontology_releases",
+    "application_create",
+    "application_develop",
+})
+
+# 规划模式只保留原本可用的探索、访谈和计划工具。业务读取另须由本轮绑定的工具包提供。
+PLAN_MODE_DEFAULT_TOOLS: frozenset[str] = frozenset(
     {
         "Read",
         "read_artifact",
         "Glob",
         "Grep",
         "Agent",
+        "TeamWait",
         "Skill",
         "SkillResource",
         "AskUserQuestion",
@@ -34,6 +44,15 @@ PLAN_MODE_ALLOWED_TOOLS: frozenset[str] = frozenset(
         "ExitPlanMode",
     }
 )
+PLAN_MODE_CONTEXT_READ_TOOLS = frozenset({
+    "application_describe_draft",
+    "application_wait_for_build",
+    "application_ontology_releases",
+    "application_runtime_get_page_context",
+    "application_runtime_read",
+})
+# 审核链先核对总范围，再按本轮裁剪过的工具集校验名称和参数。
+PLAN_MODE_ALLOWED_TOOLS = PLAN_MODE_DEFAULT_TOOLS | PLAN_MODE_CONTEXT_READ_TOOLS
 
 # 内置规则链写进 Decision.source 的来源名；其他审核员（如 LLM 审核员）使用自己的来源名。
 SOURCE_BUDGET = "budget"
@@ -179,6 +198,28 @@ class ReviewRequest:
     plan_content: str | None = None
     tools: ToolInputValidator | None = None
     policies: ToolPolicyLookup | None = None
+
+
+def check_plan_arguments(tool_name: str, arguments: dict[str, Any]) -> str | None:
+    """核对规划模式缩减的参数范围，常规审核、审批恢复与重放共用。"""
+    if tool_name == "Agent":
+        agent_type = arguments.get("agent_type")
+        if (
+            not isinstance(agent_type, str)
+            or agent_type not in PLAN_MODE_AGENT_TYPES
+            or arguments.get("agent_id") is not None
+        ):
+            return "Plan Mode只能派发Explore或Plan只读子代理。"
+    # 共享工具规范化后会补上默认页码，绑定归属仍由应用工具在执行时复核。
+    if tool_name == "application_ontology_releases" and (
+        not arguments.get("ontology_release_id")
+        or arguments.get("scope") is not None
+        or arguments.get("name") is not None
+        or arguments.get("ontology_id") is not None
+        or arguments.get("page", 1) != 1
+    ):
+        return "规划期间请只传入草稿绑定的 ontology_release_id。"
+    return None
 
 
 def check_capability(

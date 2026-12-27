@@ -7,15 +7,11 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Element = dict[str, Any]
 OntologyStatus = Literal["draft", "published", "archived"]
 WorkspaceMode = Literal["runtime", "draft", "trial", "release", "archived"]
-
-
-def _strip(value: str) -> str:
-    return value.strip()
 
 
 # ------------------------------------------------------------------ 本体与领域
@@ -23,17 +19,33 @@ def _strip(value: str) -> str:
 
 class OntologyCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128, description="本体名称")
-    domain: str = Field(min_length=1, max_length=64, description="领域名称，不存在时自动创建")
+    domain: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="兼容旧客户端的领域名称，不存在时自动创建",
+    )
+    domain_id: UUID | None = Field(default=None, description="现有领域 ID，与领域名称至少提供一项")
     description: str = Field(default="", max_length=4000, description="描述")
     icon: str | None = Field(default=None, max_length=64, description="图标名")
     build_mode: Literal["manual", "import", "assistant"] = Field(default="manual")
 
-    _strip_name = field_validator("name", "domain")(_strip)
+    @field_validator("name", "domain", mode="before")
+    @classmethod
+    def strip_names(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_domain_reference(self) -> "OntologyCreateRequest":
+        if self.domain_id is None and self.domain is None:
+            raise ValueError("请选择所属领域或提供领域名称")
+        return self
 
 
 class OntologyUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     domain: str | None = Field(default=None, min_length=1, max_length=64)
+    domain_id: UUID | None = Field(default=None, description="目标领域 ID")
     description: str | None = Field(default=None, max_length=4000)
     icon: str | None = Field(default=None, max_length=64)
     status: OntologyStatus | None = None
@@ -42,6 +54,7 @@ class OntologyUpdateRequest(BaseModel):
 class OntologyListItem(BaseModel):
     id: UUID
     name: str
+    domain_id: UUID
     domain: str
     description: str
     icon: str | None
@@ -53,6 +66,7 @@ class OntologyListItem(BaseModel):
     entity_count: int
     relation_count: int
     action_count: int
+    function_count: int
     sentinel_count: int
     projection_status: str
     created_by: str
@@ -70,6 +84,7 @@ class OntologyPage(BaseModel):
 class OntologyDomainItem(BaseModel):
     id: UUID
     name: str
+    code: str | None = Field(description="领域编码，未设置时为空")
     description: str
     ontology_count: int = Field(description="使用该领域的本体数")
     created_by: str
@@ -82,6 +97,9 @@ class OntologyDomainCreateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=64, description="领域名称，工作区内唯一")
+    code: str | None = Field(
+        default=None, min_length=1, max_length=32, description="领域编码，工作区内不区分大小写且唯一"
+    )
     description: str = Field(default="", max_length=500, description="领域说明")
 
 
@@ -89,6 +107,9 @@ class OntologyDomainUpdateRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     name: str | None = Field(default=None, min_length=1, max_length=64, description="新名称")
+    code: str | None = Field(
+        default=None, min_length=1, max_length=32, description="新领域编码，传 null 可清除"
+    )
     description: str | None = Field(default=None, max_length=500, description="新说明")
 
 

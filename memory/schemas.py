@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, Field, StringConstraints, model_validator
 
+from memory.scope import MemoryScopeKind
+
 # 模型适配器和 JSONB 提供的是 UUID 文本，仅让 ID 字段在严格校验中接受这种表示。
 MemoryReference = Annotated[UUID, Field(strict=False)]
 
@@ -61,7 +63,7 @@ MemoryBodyValue = Annotated[
 class MemoryCreateRequest(BaseModel):
     """用户显式创建长期记忆。"""
 
-    memory_key: MemoryKeyValue = Field(description="Space 内稳定且唯一的业务标识")
+    memory_key: MemoryKeyValue = Field(description="同一记忆范围内稳定且唯一的业务标识")
     memory_type: MemoryType = Field(description="Memory 类型")
     name: MemoryNameValue = Field(description="人类可读标题")
     description: MemoryDescriptionValue = Field(description="供选择器使用的摘要")
@@ -112,6 +114,8 @@ class MemoryItemSummaryResponse(BaseModel):
     """Memory 列表和搜索结果的精简视图。"""
 
     id: UUID = Field(description="Memory ID")
+    scope_kind: MemoryScopeKind = Field(description="记忆可召回的范围")
+    scope_id: UUID | None = Field(description="关联的应用或会话 ID")
     memory_key: str = Field(description="稳定业务标识")
     memory_type: MemoryType = Field(description="Memory 类型")
     name: str = Field(description="人类可读标题")
@@ -258,6 +262,8 @@ class MemoryExportItemResponse(BaseModel):
 
     id: UUID
     space_id: UUID
+    scope_kind: MemoryScopeKind
+    scope_id: UUID | None
     memory_key: str
     memory_type: MemoryType
     name: str

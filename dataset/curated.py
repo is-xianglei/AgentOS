@@ -24,6 +24,7 @@ from dataset.rows import (
     parse_primary_key,
     row_pk,
     to_text,
+    version_primary_key,
 )
 from dataset.rows import checksum as rows_checksum
 from dataset.schemas import (
@@ -205,6 +206,7 @@ class CuratedService:
             )
         else:
             rows = await self.datasets._rows_at(dataset, version, lake_columns, primary_key)
+            primary_key = version_primary_key(version.columns, primary_key)
         return {row_pk(row, primary_key): row for row in rows if row_pk(row, primary_key) in wanted}
 
     @staticmethod
@@ -247,7 +249,6 @@ class CuratedService:
     ) -> CuratedReviewDiff:
         dataset = await self.require(workspace_id, dataset_id)
         _, primary_key = self._context(dataset)
-        encoding = "plain-string" if len(primary_key) == 1 else "json-array"
         latest = await self.datasets.latest_version(dataset)
         empty = DiffPage(
             version_no=None, total=0, rows=[], offset=offset, limit=limit, has_more=False
@@ -255,7 +256,7 @@ class CuratedService:
         if latest is None:
             return CuratedReviewDiff(
                 pk=list(primary_key),
-                row_pk_encoding=encoding,
+                row_pk_encoding="plain-string" if len(primary_key) == 1 else "json-array",
                 current_row_pks=[],
                 current=empty,
                 previous=empty,
@@ -268,6 +269,7 @@ class CuratedService:
             if found is None:
                 raise dataset_error("review_not_found", "该数据集下没有这条审核记录")
             target = found
+        primary_key = version_primary_key(target.columns, primary_key)
         edits = {} if target.review_status == "approved" else await self._edits(target.id)
         rows, total = await self._rows(dataset, target, offset=offset, limit=limit)
         rows = [_overlay(row, primary_key, edits) for row in rows]
@@ -279,7 +281,7 @@ class CuratedService:
         )
         return CuratedReviewDiff(
             pk=list(primary_key),
-            row_pk_encoding=encoding,
+            row_pk_encoding="plain-string" if len(primary_key) == 1 else "json-array",
             current_row_pks=[
                 row_pk(row, primary_key) if _key_complete(row, primary_key) else None
                 for row in rows
@@ -322,16 +324,24 @@ class CuratedService:
         edits: EditMap,
     ) -> DiffDelta:
         """上一已批准版本恰好紧邻时直接用本版本变更集；否则在内存里整表比较（R3）。"""
-        _, primary_key = self._context(dataset)
+        _, lake_key = self._context(dataset)
+        primary_key = version_primary_key(target.columns, lake_key)
         changeset = await self.repo.changeset_for_version(target.id)
         immediate = previous is not None and previous.version_no == target.version_no - 1
         if immediate and changeset is not None and changeset.change_type == "run":
-            return await self._delta_from_changeset(dataset, target, changeset, edits)
+            return await self._delta_from_changeset(dataset, target, changeset, edits, primary_key)
         current_rows = [
             _overlay(row, primary_key, edits)
             for row in (await self._rows(dataset, target))[0]
         ]
-        changes = diff_rows(previous_rows, current_rows, primary_key, "overwrite")
+        previous_key = version_primary_key(previous.columns, lake_key) if previous else None
+        changes = diff_rows(
+            previous_rows,
+            current_rows,
+            primary_key,
+            "overwrite",
+            previous_primary_key=previous_key,
+        )
         by_type: dict[str, list[RowChange]] = {"added": [], "updated": [], "deleted": []}
         for change in sorted(changes, key=lambda item: item.row_pk):
             by_type[change.change_type].append(change)
@@ -359,6 +369,7 @@ class CuratedService:
         target: DatasetVersionRecord,
         changeset: DatasetChangesetRecord,
         edits: EditMap,
+        primary_key: Sequence[str],
     ) -> DiffDelta:
         """变更集样本再叠加已保存、未批准的修正：改到已变化的行就替换样本，改到未变化的行记为一条更新。"""
         changeset_id = changeset.id
@@ -400,7 +411,7 @@ class CuratedService:
             samples["updated"].sort(key=lambda item: item[0])
         total_after = target.rowcount
         return DiffDelta(
-            keyed_by=list(parse_primary_key(dataset.primary_key)) or None,
+            keyed_by=list(primary_key) or None,
             total_before=max(0, total_after - added + deleted),
             total_after=total_after,
             added_count=added,

@@ -22,6 +22,7 @@ from application.models import (
     ApplicationTemplateReleaseRecord,
     ApplicationVersionOntologyBindingRecord,
     ApplicationVersionRecord,
+    ApplicationWorkspaceRecord,
 )
 
 
@@ -41,6 +42,61 @@ class ApplicationRepository:
         self.db.add(application)
         await self.db.flush()
 
+    async def get_workspace(
+        self, version_id: UUID, *, lock: bool = False
+    ) -> ApplicationWorkspaceRecord | None:
+        stmt = select(ApplicationWorkspaceRecord).where(
+            ApplicationWorkspaceRecord.application_version_id == version_id,
+            ApplicationWorkspaceRecord.is_deleted.is_(False),
+        )
+        if lock:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return await self.db.scalar(stmt)
+
+    async def add_workspace(self, version_id: UUID, sequence: int) -> ApplicationWorkspaceRecord:
+        row = ApplicationWorkspaceRecord(application_version_id=version_id, edit_sequence=sequence)
+        self.db.add(row)
+        await self.db.flush()
+        return row
+
+    async def lock_workspace_operation(
+        self, row_id: UUID, operation_id: UUID, *, cleanup: bool = False
+    ) -> ApplicationWorkspaceRecord | None:
+        record = ApplicationWorkspaceRecord
+        stmt = (
+            select(record)
+            .where(
+                record.id == row_id,
+                record.operation_id == operation_id,
+                record.operation_deadline > func.clock_timestamp(),
+                record.is_deleted.is_(cleanup),
+            )
+            .with_for_update()
+            .execution_options(include_deleted=cleanup, populate_existing=True)
+        )
+        return await self.db.scalar(stmt)
+
+    async def next_workspace_cleanup(self) -> ApplicationWorkspaceRecord | None:
+        record = ApplicationWorkspaceRecord
+        stmt = (
+            select(record)
+            .where(
+                record.is_deleted.is_(True),
+                record.cleaned_at.is_(None),
+                or_(record.operation_deadline.is_(None), record.operation_deadline <= func.now()),
+            )
+            .order_by(record.deleted_at, record.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .execution_options(include_deleted=True)
+        )
+        return await self.db.scalar(stmt)
+
+    async def workspace_clock(self) -> datetime:
+        # 各工作节点用同一时钟判定租约，不能依赖本机时间同步。
+        result = await self.db.execute(select(func.clock_timestamp()))
+        return result.scalar_one()
+
     async def cancel_active_builds(
         self, application_id: UUID, deleted_at: datetime
     ) -> None:
@@ -58,6 +114,17 @@ class ApplicationRepository:
         )
         versions = list(await self.db.scalars(version_stmt))
         version_ids = [version.id for version in versions]
+
+        # 用户删除整个应用时一并退役工作区。保留租约，等在途工具结束或失租再卸载。
+        retire = (
+            update(ApplicationWorkspaceRecord)
+            .where(
+                ApplicationWorkspaceRecord.application_version_id.in_(version_ids),
+                ApplicationWorkspaceRecord.is_deleted.is_(False),
+            )
+            .values(is_deleted=True, deleted_at=deleted_at)
+        )
+        await self.db.execute(retire)
 
         runtime_stmt = (
             select(ApplicationRuntimeRecord)
@@ -451,7 +518,7 @@ class ApplicationRepository:
         return list(await self.db.scalars(stmt))
 
     async def claim_build(
-        self, owner: str, lease_seconds: int, build_id: UUID
+        self, owner: str, lease_seconds: int, build_id: UUID, *, runtime_template_ref: str
     ) -> BuildClaim | None:
         # 先锁运行状态，再锁指定构建，保持与入队和收尾相同的锁顺序。
         stmt = (
@@ -509,6 +576,7 @@ class ApplicationRepository:
         token = uuid4()
         locked_build.status = "running"
         locked_build.phase = "creating_sandbox"
+        locked_build.runtime_template_ref = runtime_template_ref
         locked_build.lease_owner = owner
         locked_build.lease_token = token
         locked_build.lease_expires_at = claim_time + timedelta(seconds=lease_seconds)
@@ -841,9 +909,9 @@ class ApplicationRepository:
         return {version_id: version_type for version_id, version_type in rows}
 
     async def list_visible_session_versions(
-        self, workspace_id: UUID, user_id: UUID
+        self, workspace_id: UUID, user_id: UUID, *, version_id: UUID | None = None
     ) -> list[ApplicationSessionVersion]:
-        """批量查询应用会话可关联的版本，历史发布版仍可用于回看。"""
+        """查询应用会话可关联的版本，历史发布版仍可用于回看。"""
         version = ApplicationVersionRecord
         can_develop = ApplicationRecord.developer_user_id == user_id
         stmt = (
@@ -856,6 +924,8 @@ class ApplicationRepository:
             )
             .with_only_columns(ApplicationRecord.id, version.id, version.version_type, can_develop)
         )
+        if version_id is not None:
+            stmt = stmt.where(version.id == version_id)
         return [ApplicationSessionVersion(*row) for row in await self.db.execute(stmt)]
 
     async def visible_version_numbers(

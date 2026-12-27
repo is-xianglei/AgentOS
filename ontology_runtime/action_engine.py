@@ -213,17 +213,26 @@ class ActionEngine:
             log.validation_errors = parameter_errors
             log.error_message = "动作参数校验未通过"
             return await self._finish(ActionRun(log), started)
-        planned = plan_effects(action, target, request.parameters, self.snapshot, self.now)
-        link_errors = await self._resolve_link_recipients(planned, target_record)
-        errors = [
-            *validate_action(action, target, request.parameters, self.functions, self.now),
-            *link_errors,
-            *notification_errors(planned),
-        ]
+        errors = validate_action(action, target, request.parameters, self.functions, self.now)
+        planned = []
+        if not errors:
+            planned = plan_effects(action, target, request.parameters, self.snapshot, self.now)
+            errors.extend(await self._resolve_link_recipients(planned, target_record))
+            errors.extend(notification_errors(planned))
+            for effect in planned:
+                if effect["type"] != "create_object":
+                    continue
+                # 无目标的旧入职动作从源对象取值时，所有字段都会解析为空。
+                values = effect["new_value"].values()
+                if all(v is None or (isinstance(v, str) and not v.strip()) for v in values):
+                    errors.append("创建对象的属性值全部为空，请检查动作参数和映射")
+        # 即使规则校验与计划器将来发生偏差，也不允许空计划进入审批或返回成功。
+        if not errors and not planned:
+            errors.append("动作没有可执行的效果，请检查执行规则")
         if errors:
             log = self._new_log(action, request, "failed")
             log.validation_errors = errors
-            log.error_message = "动作校验未通过"
+            log.error_message = errors[0] if len(errors) == 1 else "动作校验未通过"
             log.effects = planned
             if not request.trigger_source.startswith("application:"):
                 log.idempotency_key = None

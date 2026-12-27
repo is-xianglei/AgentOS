@@ -2,9 +2,10 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,7 +44,7 @@ class TeamDefinitionMemberInput:
 
 @dataclass(frozen=True)
 class TeamRosterMember:
-    """建会话时快照进运行时团队的一名成员。"""
+    """会话名单或轮次快照中的一名成员，同一 Agent 可承担不同角色。"""
 
     name: str
     role: str
@@ -52,11 +53,32 @@ class TeamRosterMember:
 
 @dataclass(frozen=True)
 class TeamLaunchRoster:
-    """可用于新建会话的 Team 名单：name 作运行时团队名，成员按 (sort_order, id) 升序。"""
+    """按用户选定时的顺序冻结 Team 的成员身份和分工。"""
 
     definition_id: UUID
     name: str
     members: tuple[TeamRosterMember, ...]
+
+    def to_snapshot(self) -> dict[str, Any]:
+        """只保存可重放的名单，成员的实际权限与可用状态仍在执行时检查。"""
+        members = [
+            {"agent_id": str(member.agent_id), "name": member.name, "role": member.role}
+            for member in self.members
+        ]
+        return {"name": self.name, "members": members}
+
+    @classmethod
+    def read_snapshot(cls, definition_id: UUID, data: dict[str, Any]) -> TeamLaunchRoster | None:
+        """损坏的快照交给后台执行体报错收尾，避免唤醒事务回滚后回合一直排队。"""
+        fields = {"name": data.get("name"), "members": data.get("members")}
+        try:
+            roster = TeamDefinitionCreateRequest.model_validate(fields)
+        except ValidationError:
+            return None
+        members = tuple(
+            TeamRosterMember(item.name, item.role, item.agent_id) for item in roster.members
+        )
+        return cls(definition_id, roster.name, members)
 
 
 @dataclass(frozen=True)
@@ -185,19 +207,19 @@ class TeamDefinitionService:
         self,
         definition_id: UUID,
         workspace_id: UUID,
+        *,
+        snapshot: tuple[TeamRosterMember, ...] | None = None,
     ) -> TeamLaunchRoster:
-        """按可信工作区取可用于新建会话的名单，供运行时准入时预建运行时团队。
-
-        定义不存在 404、已停用 409；任一成员的 Agent 不可运行时沿用 Agent 的错误码，
-        details 带上成员名。名单在建会话时快照，之后改定义不影响已有会话。
-        """
+        """校验团队状态和实际执行成员。已有会话沿用选定团队时的名单。"""
         definition = await self._get_required(workspace_id, definition_id)
         if not definition.is_enabled:
             raise AgentException.message("Team已停用", status_code=409)
-        # 关系声明里已有同样的 order_by，这里再排一次，不依赖加载方式。
-        ordered = sorted(definition.members, key=lambda item: (item.sort_order, item.id))
-        members: list[TeamRosterMember] = []
-        for item in ordered:
+        if snapshot is None:
+            ordered = sorted(definition.members, key=lambda item: (item.sort_order, item.id))
+            snapshot = tuple(
+                TeamRosterMember(item.name, item.role, item.agent_id) for item in ordered
+            )
+        for item in snapshot:
             try:
                 await self.agent_definition_service.require_runnable(item.agent_id, workspace_id)
             except AgentException as exc:
@@ -206,11 +228,10 @@ class TeamDefinitionService:
                     {"member": item.name, "agent_id": item.agent_id},
                     status_code=exc.status_code,
                 ) from exc
-            members.append(TeamRosterMember(name=item.name, role=item.role, agent_id=item.agent_id))
         return TeamLaunchRoster(
             definition_id=definition.id,
             name=definition.name,
-            members=tuple(members),
+            members=snapshot,
         )
 
     async def _require_valid_members(

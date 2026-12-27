@@ -102,6 +102,22 @@ class SandboxRepository:
         )
         return (await self.db.scalars(stmt)).first()
 
+    async def list_call_commands(
+        self, session_id: UUID, run_id: UUID, caller_key: str, tool_use_ids: tuple[str, ...],
+    ) -> list[SandboxCommandRecord]:
+        """只读本次发起方的命令，以看护进程写入的最新状态刷新会话缓存。"""
+        stmt = (
+            select(SandboxCommandRecord)
+            .where(
+                SandboxCommandRecord.session_id == session_id,
+                SandboxCommandRecord.run_id == run_id,
+                SandboxCommandRecord.caller_key == caller_key,
+                SandboxCommandRecord.tool_use_id.in_(tool_use_ids),
+            )
+            .execution_options(populate_existing=True)
+        )
+        return list(await self.db.scalars(stmt))
+
     async def add_command(self, record: SandboxCommandRecord) -> SandboxCommandRecord:
         self.db.add(record)
         await self.db.flush()
@@ -114,6 +130,38 @@ class SandboxRepository:
             SandboxCommandRecord.state.in_(COMMAND_RUNNING_STATES),
         )
         return int(await self.db.scalar(stmt) or 0)
+
+    async def open_command_states(self, session_id: UUID, recipient: str) -> dict[UUID, str]:
+        """取得运行中和通知待领取的命令快照，供切换时核对是否完整认领。"""
+        # 切换方已持会话锁，看护方先锁命令再唤醒会话。这里只读已提交状态，避免反向加锁。
+        stmt = select(SandboxCommandRecord.id, SandboxCommandRecord.state).where(
+            SandboxCommandRecord.session_id == session_id,
+            SandboxCommandRecord.recipient == recipient,
+            or_(
+                SandboxCommandRecord.state.in_(COMMAND_RUNNING_STATES),
+                SandboxCommandRecord.notice_state == "pending",
+            ),
+        )
+        return {command_id: state for command_id, state in await self.db.execute(stmt)}
+
+    async def open_team_notifications(
+        self, session_id: UUID, recipient_prefix: str,
+    ) -> list[SandboxCommandRecord]:
+        """切换名单时查找可能发送通知的队友命令及尚未认领的通知。"""
+        stmt = (
+            select(SandboxCommandRecord)
+            .where(
+                SandboxCommandRecord.session_id == session_id,
+                SandboxCommandRecord.recipient.startswith(recipient_prefix),
+                or_(
+                    SandboxCommandRecord.state.in_(COMMAND_RUNNING_STATES),
+                    SandboxCommandRecord.notice_state == "pending",
+                ),
+            )
+            .order_by(SandboxCommandRecord.finished_at, SandboxCommandRecord.id)
+            .execution_options(populate_existing=True)
+        )
+        return list(await self.db.scalars(stmt))
 
     async def list_session_commands(
         self,
@@ -159,7 +207,12 @@ class SandboxRepository:
         return list(await self.db.scalars(stmt))
 
     async def pending_notices(
-        self, session_id: UUID, recipient: str, limit: int
+        self,
+        session_id: UUID,
+        recipient: str,
+        limit: int | None,
+        *,
+        skip_locked: bool = False,
     ) -> list[SandboxCommandRecord]:
         stmt = (
             select(SandboxCommandRecord)
@@ -170,8 +223,10 @@ class SandboxRepository:
             )
             .order_by(SandboxCommandRecord.finished_at, SandboxCommandRecord.id)
             .limit(limit)
-            .with_for_update()
+            .with_for_update(skip_locked=skip_locked)
         )
+        if skip_locked:
+            stmt = stmt.execution_options(populate_existing=True)
         return list(await self.db.scalars(stmt))
 
     async def has_pending_notice(self, session_id: UUID, recipient: str) -> bool:

@@ -19,6 +19,7 @@ from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.gates import (
     DatasetInfo,
+    action_rule_issues,
     mapping_dataset_ids,
     mapping_issues,
     mapping_warnings,
@@ -181,6 +182,7 @@ class TrialService:
                 else [],
             ),
             check("structure", "结构引用完整", structure_issues(version.snapshot)),
+            check("action_rules", "动作执行规则", action_rule_issues(version.snapshot)),
             check("mapping_contract", "映射契约", mapping_issues(version.snapshot, infos)),
             check(
                 "semantic_consistency",
@@ -325,6 +327,12 @@ class TrialService:
             trial.result = result
             await self.db.flush()
             return trial
+        # 仅在明确保留运行态对象的试跑中记录来源，普通数据集投影不产生此项。
+        retained = [
+            item["instance_key"] for item in outcome.objects if item.get("source") == "action"
+        ]
+        if retained:
+            result["retained_action_keys"] = retained
         await self.ontologies.repo.add_trial_objects(
             [
                 {
@@ -416,7 +424,8 @@ async def impact_report(
     digest = impact_hash(diff)
     outdated = version.base_release_id != ontology.current_release_id
     trial = (await service.ontologies.repo.latest_trials([version.id])).get(version.id)
-    errors: list[dict[str, Any]] = []
+    # 已通过旧版试跑的冻结草稿也必须满足当前动作门禁。
+    errors = action_rule_issues(version.snapshot)
     version_issue = {"kind": "version", "id": str(version.id), "name": version.version_number}
     if outdated:
         errors.append(
@@ -527,6 +536,7 @@ def compute_trial(
     snapshot = ticket.snapshot
     errors = [
         *structure_issues(snapshot),
+        *action_rule_issues(snapshot),
         *mapping_issues(snapshot, infos),
         *ticket.semantic_errors,
     ]

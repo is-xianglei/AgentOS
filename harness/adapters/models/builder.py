@@ -75,16 +75,11 @@ def build_resolved_model(record: ProviderEndpoint, effort: Effort | None) -> Res
 
     effort 为 None 时按 fast 处理（见 ReasoningLevels.level），工作区端点没有独立的默认思考开关。
     """
-    context_length = (record.extra_config or {}).get("context_length")
-    # type() 判断排除 bool 等 int 子类，与保存时的校验口径一致。
-    if type(context_length) is not int:
-        context_length = None
     client = build_model_client(record)
     return ResolvedModel(
         client=client,
         settings=ModelSettings(model_id=record.model_name, effort=effort),
         provider_record_id=record.provider_id,
-        context_length=context_length,
-        cached_capacity=client.cached_context_capacity,
+        fetch_capacity=client.capacity.fetch,
         count_input=client.count_context_input,
     )

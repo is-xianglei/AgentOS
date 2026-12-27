@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  #application-scroll-viewport { margin: 20px; width: 360px; height: 320px; overflow: auto }
+  article, section { border: 1px solid silver; padding: 12px }
+  section { height: 144px }
+</style>
+<div id="application-scroll-viewport">
+  <main data-agentos-preview-view="main">
+    <h1>标题</h1>
+    <article data-agentos-preview-id="orders" data-agentos-preview-revision="1"></article>
+  </main>
+</div>
+<script src="sdk.js"></script>
+<script>
+  // 逐帧推演时间线，headless 的虚拟时间不会稳定触发显示器刷新。
+  window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 32)
+  window.cancelAnimationFrame = clearTimeout
+  const mode = location.hash.slice(1)
+  const motion = window.matchMedia("(prefers-reduced-motion: reduce)")
+  Object.defineProperty(motion, "matches", {value: mode === "reduced"})
+  window.matchMedia = () => motion
+  const viewport = document.getElementById("application-scroll-viewport")
+  const orders = document.querySelector("article")
+  orders.innerHTML = "<section><h2>详情</h2><p>测试逐字绘制</p></section>".repeat(8)
+  const first = orders.querySelector("h2").firstChild
+  const result = { steps: 0, reversed: false, early: 0, visible: false, edgeLabel: false }
+  const sdk = Preview.createPreviewAnimator(message => {
+    if (message.kind === "preview:prepared") result.ids = message.targetIds
+    if (message.kind === "preview:finished") result.status = message.status
+  })
+  sdk.markRendered()
+  const targets = [{id: "orders", revision: 1, effect: "reveal"}]
+  sdk.receive({ kind: "preview:prepare", view: "main", targets, planId: "p" })
+  sdk.receive({ kind: "preview:play", planId: "p" })
+  result.agents = document.querySelectorAll(".cc-agent").length
+  result.untouched = first === orders.querySelector("h2").firstChild && !orders.querySelector("[data-cc-chunk]")
+  const start = performance.now()
+  let previous = 0
+  function check() {
+    const y = viewport.scrollTop
+    if (y > previous) result.steps++
+    if (y < previous) result.reversed = true
+    previous = y
+    if (performance.now() - start < 1000) result.early = y
+    const bounds = viewport.getBoundingClientRect()
+    for (const cursor of document.querySelectorAll('.cc-agent[data-mode="cross"]')) {
+      const pos = cursor.getBoundingClientRect()
+      if (pos.left < bounds.right - 60 || pos.top < bounds.top || pos.top > bounds.bottom) continue
+      const label = cursor.querySelector(".cc-tag").getBoundingClientRect()
+      if (label.width > 0 && label.right <= pos.left) result.edgeLabel = true
+    }
+    for (const agent of document.querySelectorAll('.cc-agent[data-mode="beam"]')) {
+      const top = agent.getBoundingClientRect().top
+      if (top < bounds.top || top > bounds.bottom) continue
+      if (y > 200) result.visible = true
+    }
+    if (mode === "manual" && y > 80) viewport.scrollTop = 15
+    if (result.ids.length && !result.status && performance.now() - start < 15000) {
+      requestAnimationFrame(check)
+      return
+    }
+    sdk.close()
+    result.max = viewport.scrollHeight - viewport.clientHeight
+    result.top = viewport.scrollTop
+    result.outer = window.scrollY
+    result.clean = !document.querySelector(".cc-layer, [data-agentos-preview-masked], [inert], #cursorcrew-css")
+    document.body.textContent = JSON.stringify(result)
+  }
+  check()
+</script>

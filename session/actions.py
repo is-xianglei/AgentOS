@@ -8,12 +8,9 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.errors import AgentException
 from harness.app.compaction import ContextCompaction
 from harness.app.ports import ModelResolver
 from harness.domain.context import Context
-from harness.domain.messages import UserMessage
-from harness.domain.prompts.compaction import COMPRESSED_PREFIX
 from harness.domain.roles.compactor import Compactor
 from runtime.artifact_context import load_model_artifacts
 from runtime.lead_context import ContextWindowEstimator
@@ -36,14 +33,18 @@ async def compact_session(
     service = SessionService(db)
     source = await service.prepare_manual_compaction(session_id, user_id, workspace_id)
     compactor = Compactor()
-    tokens_before = compactor.estimate_tokens(source.history) if source.history else 0
-    unchanged = SessionCompactResponse(
-        compacted=False,
-        history_tokens_before=tokens_before,
-        history_tokens_after=tokens_before,
-    )
+    history = compactor.micro_compact(source.history)
+
+    def unchanged() -> SessionCompactResponse:
+        tokens_before = compactor.estimate_tokens(history)
+        return SessionCompactResponse(
+            compacted=False,
+            history_tokens_before=tokens_before,
+            history_tokens_after=tokens_before,
+        )
+
     if source.through_message_id is None or not source.history:
-        return unchanged
+        return unchanged()
 
     compaction = ContextCompaction()
     compaction.model = await models.resolve(db, workspace_id, user_id, "compact")
@@ -55,26 +56,20 @@ async def compact_session(
             workspace_id=workspace_id,
             user_id=user_id,
         )
-        await db.commit()
         return replace(context, messages=messages)
 
-    history = compactor.micro_compact(source.history)
-    compacted = await compaction.summarize(history, prepare_context=prepare_context)
-    summary = UserMessage.from_content(compacted[0]["content"]).text
-    if not summary.removeprefix(COMPRESSED_PREFIX).strip():
-        raise AgentException.message("上下文压缩失败：模型返回空摘要", status_code=502)
-    tokens_after = compactor.estimate_tokens(compacted)
-    if tokens_after >= tokens_before:
-        return unchanged
-
-    session = await service.finish_manual_compaction(
+    candidate = await compaction.summarize(history, prepare_context=prepare_context)
+    if candidate is None:
+        return unchanged()
+    compacted = candidate.rows()
+    result = await service.finish_manual_compaction(
         session_id,
         user_id,
         workspace_id,
         base_snapshot_id=source.snapshot_id,
         through_message_id=source.through_message_id,
         messages=compacted,
-        summary=summary,
+        summary=candidate.message.text,
     )
     # 前端收到成功响应就可能发送下一条消息，先提交让新轮次读到快照。
     await db.commit()
@@ -82,11 +77,15 @@ async def compact_session(
     preview = None
     try:
         async with asyncio.timeout(_CONTEXT_PREVIEW_TIMEOUT):
-            window = await estimate_context(db, session, compacted)
+            window = await estimate_context(db, result.session, compacted)
         if window is not None:
             preview = ContextWindowResponse.model_validate(window.to_dict(updated_at))
+            if not await service.save_compaction_preview(result, preview):
+                preview = None
+            await db.commit()
     except Exception as exc:
         # 预览所读的配置、远程工具或计数可能不可用，压缩快照已独立提交。
+        preview = None
         await db.rollback()
         logger.warning(
             "压缩已完成，上下文估算暂不可用",
@@ -94,7 +93,7 @@ async def compact_session(
         )
     return SessionCompactResponse(
         compacted=True,
-        history_tokens_before=tokens_before,
-        history_tokens_after=tokens_after,
+        history_tokens_before=candidate.tokens_before,
+        history_tokens_after=candidate.tokens_after,
         context_window=preview,
     )

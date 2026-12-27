@@ -8,14 +8,23 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent.service import AgentDefinitionService, AgentRuntimeConfig
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
+from core.errors import AgentException
 from core.wake import WakeHint
-from session.service import SessionService, SessionView
+from harness.domain.collaboration import Assignment
+from runtime.operations.turn import read_active_plan
+from session.contexts import active_context, require_context_kind
+from session.models import APPLICATION_DEVELOPMENT_KIND
+from session.service import SessionContextView, SessionService, SessionView
 from team.service import (
+    ActivationLaunch,
     ActivationState,
     CycleEnd,
     RoundStart,
     TeamService,
 )
+from team_definition.service import TeamLaunchRoster, TeamRosterMember
 
 # ---------- 激活的读取操作 ----------
 
@@ -99,12 +108,15 @@ async def abandon_activation(
 
 @dataclass(frozen=True)
 class TeammateSource:
-    """队友一次激活的运行边界要读的：所属会话（lead 的绑定与模型选项）、会话最新的 lead 回合（继承冻结的记忆）、
-    以及 Team 名单成员按自建 Agent 运行时的运行配置（内置类型队友为 None）。"""
+    """单轮成员继承所属回合的绑定与记忆，普通队友继承最近一轮的记忆。"""
 
     session: SessionView
     latest_turn_id: UUID | None
     agent: AgentRuntimeConfig | None
+    assignment: Assignment | None = None
+    team_name: str | None = None
+    context_id: UUID | None = None
+    read_only: bool = False
 
 
 async def read_session_owner(db: AsyncSession, session_id: UUID) -> tuple[UUID, UUID]:
@@ -113,15 +125,91 @@ async def read_session_owner(db: AsyncSession, session_id: UUID) -> tuple[UUID, 
 
 
 async def read_teammate_source(
-    db: AsyncSession, session_id: UUID, workspace_id: UUID, agent_id: UUID | None
+    db: AsyncSession,
+    session_id: UUID,
+    workspace_id: UUID,
+    agent_id: UUID | None,
+    *,
+    activation: ActivationLaunch,
 ) -> TeammateSource:
-    """读取操作：一个快照里读完队友激活的运行边界来源；自建 Agent 不可运行时抛中文业务异常（按激活失败收尾）。"""
+    """按真实激活读取成员配置。临时团队只继承发出分工的回合，恢复时重新校验授权。"""
+    if activation.session_id != session_id or activation.agent_id != agent_id:
+        raise AgentException.message("激活与会话或成员身份不一致", status_code=409)
+    scope = await TeamService(db).require_activation_scope(activation)
     sessions = SessionService(db)
+    session = await sessions.get_required(session_id)
+    if session.workspace_id != workspace_id or session.lifecycle == "archived":
+        raise AgentException.message("成员所属会话已不可用", status_code=409)
+    assignment = None
+    team_name = None
+    context_id = None
+    read_only = activation.read_only
+    if scope is None:
+        view = await sessions.view(session)
+        parent_id = await sessions.latest_turn_id(session_id)
+    else:
+        parent_id = scope.turn_id
+        turn = await sessions.get_turn_required(parent_id)
+        if turn.user_id != session.user_id or turn.workspace_id != workspace_id:
+            raise AgentException.message("团队分工所属回合的用户或工作区已变化", status_code=409)
+        view = await sessions.turn_session_view(session, turn)
+        if view.team_definition_id is None or agent_id is None:
+            raise AgentException.message("本轮执行对象不是有效团队", status_code=409)
+        roster = TeamLaunchRoster.read_snapshot(view.team_definition_id, turn.execution_target or {})
+        assignment = scope.assignment(activation.member_name)
+        seats = tuple(
+            TeamRosterMember(item.name, item.role, item.agent_id) for item in scope.progress.members
+        )
+        if (
+            roster is None or roster.name != scope.progress.team_name
+            or roster.members != seats or assignment.agent_id != agent_id
+        ):
+            raise AgentException.message("本轮成员与负责人选定的名单不匹配", status_code=409)
+        team_name = roster.name
+        context_id = turn.context_id
+        await _verify_mailbox_context(db, view, parent_id, context_id)
+        # 不允许恢复或后继激活放宽派发时的限制，计划模式在激活时也需要重新读取。
+        read_only = (
+            read_only
+            or context_id is not None
+            or assignment.stage == "review"
+            or scope.progress.clarification_id is not None
+            or await read_active_plan(db, session_id) is not None
+        )
     agent = None
     if agent_id is not None:
         agent = await AgentDefinitionService(db).get_runtime_config(workspace_id, agent_id)
     return TeammateSource(
-        session=await sessions.view(await sessions.get_required(session_id)),
-        latest_turn_id=await sessions.latest_turn_id(session_id),
+        session=view,
+        latest_turn_id=parent_id,
         agent=agent,
+        assignment=assignment,
+        team_name=team_name,
+        context_id=context_id,
+        read_only=read_only,
+    )
+
+
+async def _verify_mailbox_context(
+    db: AsyncSession,
+    session: SessionView,
+    turn_id: UUID,
+    context_id: UUID | None,
+) -> None:
+    """邮件可能排队或在恢复后才被读取，投递时的业务授权不能替代当前授权。"""
+    context = await active_context(db, session.id)
+    if (context.id if context is not None else None) != context_id:
+        raise AgentException.message("成员所属业务上下文已变更", status_code=409)
+    if context is None:
+        return
+    kind = require_context_kind(context.kind)
+    if context.kind == APPLICATION_DEVELOPMENT_KIND:
+        # 复核应用权限与草稿归属。源码已在负责人邮件中冻结，不重复下载及锁定制品。
+        await AuthorizationService(db).require(
+            session.workspace_id, session.user_id, Permission.APPLICATION_READ,
+        )
+        await kind.resolve_target(db, context, session.user_id, session.workspace_id)
+        return
+    await kind.collaboration_source(
+        db, SessionContextView.of(context), turn_id, session.user_id, session.workspace_id,
     )

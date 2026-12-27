@@ -33,7 +33,7 @@ class ActorRole(str, Enum):
 
     ORCHESTRATOR = "orchestrator"  # 会话主循环与 Workflow 编排者
     SUBAGENT = "subagent"  # Agent 工具派的一次性子代理与 Workflow 成员
-    TEAMMATE = "teammate"  # TeamSpawn 派的持久成员
+    TEAMMATE = "teammate"  # 经邮箱激活的常驻或临时团队成员
 
 
 class EventType(str, Enum):
@@ -222,6 +222,52 @@ class Usage:
     output_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
+    # 兼容网关有时只回传一项。标志仅供合并窗口时使用，保持 turn_end 的原有整数契约。
+    input_tokens_known: bool = True
+    output_tokens_known: bool = True
+
+    @classmethod
+    def from_counts(
+        cls,
+        *,
+        input_tokens: object,
+        output_tokens: object,
+        cache_creation_input_tokens: object = None,
+        cache_read_input_tokens: object = None,
+        input_includes_cache: bool = True,
+    ) -> Usage | None:
+        """只采信非负整数，缺失字段不覆盖已知的窗口用量。"""
+        if type(input_tokens) is not int or input_tokens < 0:
+            input_tokens = None
+        if type(output_tokens) is not int or output_tokens < 0:
+            output_tokens = None
+        if type(cache_creation_input_tokens) is not int or cache_creation_input_tokens < 0:
+            cache_creation_input_tokens = 0
+        if type(cache_read_input_tokens) is not int or cache_read_input_tokens < 0:
+            cache_read_input_tokens = 0
+        # 非空请求的总输入不可能为零。Anthropic 将缓存另计，未缓存部分允许为零。
+        has_cache = cache_creation_input_tokens > 0 or cache_read_input_tokens > 0
+        if input_tokens == 0 and (input_includes_cache or not has_cache):
+            input_tokens = None
+        if input_tokens is None and output_tokens is None:
+            return None
+        return cls(
+            input_tokens=input_tokens or 0,
+            output_tokens=output_tokens or 0,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            input_tokens_known=input_tokens is not None,
+            output_tokens_known=output_tokens is not None,
+        )
+
+    def context_input_tokens(self, provider: str | None) -> int | None:
+        """Anthropic 的缓存另计，OpenAI 已计入输入。保留原始计费字段供 turn_end 使用。"""
+        if not self.input_tokens_known:
+            return None
+        tokens = self.input_tokens
+        if provider == "anthropic":
+            tokens += self.cache_creation_input_tokens + self.cache_read_input_tokens
+        return tokens
 
     def to_dict(self) -> dict[str, Any]:
         return {

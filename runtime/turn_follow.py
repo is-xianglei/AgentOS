@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
+from core.context_usage import restore_context_window
 from core.events import MODEL_ATTEMPT_DISCARDED, RunEvent
 from core.run_events import (
     START_CURSOR,
@@ -145,9 +146,18 @@ async def _tail(
                 continue
             if event.get("type") == MODEL_ATTEMPT_DISCARDED:
                 snapshot = event.get("snapshot")
-                if isinstance(snapshot, dict):
-                    yield snapshot
+                if not isinstance(snapshot, dict):
+                    continue
+                # 撤回帧内嵌的快照和下方的增量事件均绕过了状态折叠。
+                data = snapshot.get("state")
+                if isinstance(data, dict) and data.get("context_usage") is not None:
+                    window = restore_context_window(data["context_usage"])
+                    snapshot = {**snapshot, "state": {**data, "context_usage": window}}
+                yield snapshot
                 continue
+            if event.get("type") == "context_usage":
+                window = restore_context_window(event.get("context_window"))
+                event = {**event, "context_window": window}
             yield event
             if event.get("type") == "run_end":
                 return
@@ -202,8 +212,8 @@ async def _follow_input(
     读到的 run_end 是终态而输入不是这个回合认领的(越过了它的最后一个轮次边界,由终态在同一事务建的后继认领;
     或回合被停止,排队的发言交给后继),按库里的事实切到负责它的回合:推一帧 run_switched(带新 turn_id 与
     previous_turn_id)再跟随。run_end 一定在终态提交之后写出,此时读到的认领关系已是终态之后的事实。
-    挂起等人(awaiting_interaction)不是终态:流在这里结束,与新回合的流一致;决定之后同一回合在第一个轮次边界
-    认领排队的发言,由决定接口的流跟随。输入没有回合负责(会话已归档)时结束。
+    挂起等待人工交互时结束流。决定接口跟随恢复后的回合，独立委派等仍留给后继回合。
+    输入没有回合负责（会话已归档）时结束。
     """
     current = turn_id
     while True:

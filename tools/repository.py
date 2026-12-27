@@ -61,7 +61,8 @@ class ToolCatalogRepository:
         )
         await self.db.execute(stmt)
 
-    async def mark_missing_deleted(self, runtime_names: set[str]) -> None:
+    async def mark_missing_deleted(self, runtime_names: set[str]) -> dict[UUID, str]:
+        """返回本次下架的内置工具 ID 和运行时名称，供同一事务清理绑定与权限。"""
         stmt = (
             update(ToolRecord)
             .where(
@@ -74,8 +75,10 @@ class ToolCatalogRepository:
                 deleted_at=func.now(),
                 updated_at=func.now(),
             )
+            .returning(ToolRecord.id, ToolRecord.runtime_name)
         )
-        await self.db.execute(stmt)
+        removed = await self.db.execute(stmt)
+        return {tool_id: name for tool_id, name in removed}
 
     async def get_by_id(self, tool_id: UUID) -> ToolRecord | None:
         return await self.db.get(ToolRecord, tool_id)
@@ -253,6 +256,24 @@ class ToolRepository:
                 ToolCallRecord.caller_key == caller_key,
                 ToolCallRecord.tool_use_id.in_(list(tool_use_ids)),
             )
+            .execution_options(populate_existing=True)
+        )
+        return list(await self.db.scalars(stmt))
+
+    async def list_builtin_calls(
+        self, session_id: UUID, run_id: UUID, caller_key: str, tool_name: str,
+    ) -> list[ToolCallRecord]:
+        """只取该发起方实际登记的内置工具调用，包括失败和未执行的记录。"""
+        stmt = (
+            select(ToolCallRecord)
+            .where(
+                ToolCallRecord.session_id == session_id,
+                ToolCallRecord.run_id == run_id,
+                ToolCallRecord.caller_key == caller_key,
+                ToolCallRecord.tool_name == tool_name,
+                ToolCallRecord.source.is_(None),
+            )
+            .order_by(ToolCallRecord.finished_at, ToolCallRecord.id)
             .execution_options(populate_existing=True)
         )
         return list(await self.db.scalars(stmt))

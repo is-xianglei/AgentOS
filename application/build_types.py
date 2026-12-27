@@ -1,10 +1,22 @@
-"""应用构建 Worker 与数据仓储共用的不可变认领信息。"""
+"""应用构建与验收所需的不可变输入。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 BUILD_TOPIC = "application.build"
+
+
+@dataclass(frozen=True)
+class VerificationSnapshot:
+    """从同一版草稿读取的源码及模板基线。"""
+
+    application_id: UUID
+    version_id: UUID
+    source: bytes = field(repr=False)
+    sdk_version: str
+    sdk_hash: str
+    protected_files: tuple[str, ...]
 
 
 @dataclass(frozen=True)

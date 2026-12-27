@@ -1,25 +1,26 @@
 import logging
 import math
 import re
-import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
-from uuid import UUID
+from uuid import NIL, UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from harness.app.ports import ModelClient
-from harness.domain.messages import UserMessage
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
 from memory.schemas import MemoryReference
-from memory.service import MEMORY_BODY_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS
+from memory.scope import USER_SCOPE, MemoryScope
+from memory.service import MEMORY_BODY_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS, RenderedMemoryCatalog
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService
 
+# 英文句点后须有空白或已到文末，避免把小数、版本号和文件名截成两句。
+_SENTENCE_END = re.compile(r"[。！？!?；;\r\n]|\.(?=\s|$)")
 _MEMORY_KEY_PATTERN = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 # 英文凭据模式与中文敏感表述并列维护；中文模式匹配“密码是/为/：值”这类口语化泄露。
 _CREDENTIAL_PATTERNS = (
@@ -53,7 +54,20 @@ class ExtractedMemory(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=500)
     body: str = Field(min_length=1)
+    session_only: bool = Field(
+        default=False,
+        description="一次性要求、临时任务和开发进度仅保留在会话历史，不写入长期记忆",
+    )
+    preference_quote: str | None = Field(
+        default=None,
+        min_length=1,
+        description="user 和 feedback 须逐字引用本轮同一条用户输入中的完整偏好或纠正",
+    )
     source_message_ids: list[MemoryReference] = Field(min_length=1, max_length=10)
+    supplements_existing: bool = Field(
+        default=False,
+        description="同一主题有明确兼容的补充时为 true，正文只写新增事实，不能同时推翻旧记忆",
+    )
     supersedes_existing: bool = Field(
         default=False,
         description=(
@@ -105,9 +119,9 @@ class MemoryExtractionResult(BaseModel):
 
     @model_validator(mode="after")
     def validate_unique_keys(self) -> MemoryExtractionResult:
-        keys = [candidate.memory_key for candidate in self.memories]
+        keys = [(candidate.type == "user", candidate.memory_key) for candidate in self.memories]
         if len(keys) != len(set(keys)):
-            raise ValueError("同一提取结果不能包含重复memory_key")
+            raise ValueError("同一范围不能包含重复memory_key")
         # 超量候选截断到配置上限并保留告警，而不是判为 invalid_extractor_output。
         limit = settings.memory_extractor_max_items
         if len(self.memories) > limit:
@@ -125,36 +139,48 @@ class ExtractionMessage:
 
     id: UUID
     role: str
-    content: str
-
-    def to_dict(self) -> dict[str, str]:
-        return {"id": str(self.id), "role": self.role, "content": self.content}
-
-
-@dataclass(frozen=True)
-class PreparedMemoryExtraction:
-    """关闭读取事务后仍可安全使用的提取输入。"""
-
-    job_id: UUID
-    space_id: UUID
-    session_id: UUID
+    content: str | tuple[str, ...]
     turn_id: UUID
-    user_id: UUID
-    workspace_id: UUID
-    model: str
-    prompt_version: str
-    mode: str
-    catalog_version: int
-    catalog_entries: tuple[MemoryCatalogEntry, ...]
-    messages: tuple[ExtractionMessage, ...]
-    client: ModelClient | None = field(default=None, repr=False, compare=False)
+    truncated: bool = False
+
+    @property
+    def text(self) -> str:
+        if isinstance(self.content, tuple):
+            return "\n\n".join(self.content)
+        return self.content
+
+    def supports_quote(self, quote: str, turn_id: UUID) -> bool:
+        """完整原话可以是独立的一句或多句，不能摘掉同句中的否定词或前置条件。"""
+        if not quote or self.role != "user" or self.turn_id != turn_id:
+            return False
+        if not isinstance(self.content, tuple):
+            return False
+        pattern = rf"(?:^|{_SENTENCE_END.pattern})[ \t]*{re.escape(quote)}"
+        if quote.endswith("."):
+            pattern += r"(?=\s|$)"
+        elif not _SENTENCE_END.fullmatch(quote[-1]):
+            pattern += rf"[ \t]*(?=$|{_SENTENCE_END.pattern})"
+        return any(re.search(pattern, text) for text in self.content)
+
+    def to_dict(self, turn_id: UUID) -> dict[str, Any]:
+        message: dict[str, Any] = {
+            "id": str(self.id),
+            "role": self.role,
+            "current_turn": self.turn_id == turn_id,
+            "truncated": self.truncated,
+        }
+        if isinstance(self.content, tuple):
+            message["inputs"] = list(self.content)
+        else:
+            message["content"] = self.content
+        return message
 
 
 @dataclass(frozen=True)
 class ExtractionSource:
     """提取输入的数据部分：Job 冻结的模型配置、来源轮次、脱敏消息窗口与 Catalog 快照，不含 ORM 对象。
 
-    模型端点由动作层按 job_model、provider_id 解析后经 prepared() 补齐（解析器属适配层，数据层不导入）。
+    动作层按 job_model、provider_id 解析端点，写回时复用模型实际读取的证据和目录版本。
     """
 
     job_id: UUID
@@ -166,34 +192,19 @@ class ExtractionSource:
     job_model: str | None
     provider_id: UUID | None
     prompt_version: str
-    mode: str
     catalog_version: int
     catalog_entries: tuple[MemoryCatalogEntry, ...]
     messages: tuple[ExtractionMessage, ...]
+    local_scope: MemoryScope
 
-    def prepared(self, *, model: str, client: ModelClient) -> PreparedMemoryExtraction:
-        """补齐解析出的模型与客户端；Job 冻结的执行模式无效时抛不可重试失败。"""
-        if self.mode not in {"active", "shadow"}:
-            raise MemoryExtractionFailure(
-                "invalid_mode",
-                "提取Job执行模式无效",
-                retryable=False,
-            )
-        return PreparedMemoryExtraction(
-            job_id=self.job_id,
-            space_id=self.space_id,
-            session_id=self.session_id,
-            turn_id=self.turn_id,
-            user_id=self.user_id,
-            workspace_id=self.workspace_id,
-            model=model,
-            prompt_version=self.prompt_version,
-            mode=self.mode,
-            catalog_version=self.catalog_version,
-            catalog_entries=self.catalog_entries,
-            messages=self.messages,
-            client=client,
-        )
+
+@dataclass(frozen=True)
+class PreparedMemoryExtraction:
+    """事务外调用模型，客户端不随提取来源传入写事务。"""
+
+    source: ExtractionSource
+    model: str
+    client: ModelClient | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -209,7 +220,6 @@ class MemoryApplyResult:
     unchanged_ids: tuple[UUID, ...]
     rejected_count: int
     catalog_version: int
-    mode: str = "active"
     superseded_ids: tuple[UUID, ...] = ()
     rejected_candidates: tuple[dict[str, str], ...] = ()
 
@@ -255,10 +265,49 @@ class MemoryExtractionService:
         turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
+        projected = await self._read_window(sessions, session, turn)
+        application_id = await sessions.application_id_for_turn(turn)
+        local_scope = MemoryScope.for_turn(session.id, turn.context_id, application_id)
+        catalog = await self.memory_repo.get_catalog_snapshot(
+            turn.workspace_id,
+            turn.user_id,
+            limit=MEMORY_CATALOG_MAX_ITEMS + 1,
+            local_scope=local_scope,
+        )
+        if catalog.space_id != job.space_id:
+            raise MemoryExtractionFailure("space_scope_invalid", "Job目标空间无效", retryable=False)
+        if len(catalog.entries) > MEMORY_CATALOG_MAX_ITEMS:
+            raise MemoryExtractionFailure("catalog_full", "Memory Catalog已满", retryable=False)
+
+        provider_id = job.payload.get("model_provider_id")
+        return ExtractionSource(
+            job_id=job.id,
+            space_id=job.space_id,
+            session_id=session.id,
+            turn_id=turn.id,
+            user_id=turn.user_id,
+            workspace_id=turn.workspace_id,
+            job_model=job.model,
+            provider_id=UUID(provider_id) if provider_id else None,
+            prompt_version=job.prompt_version or settings.memory_extractor_prompt_version,
+            catalog_version=catalog.catalog_version,
+            catalog_entries=catalog.entries,
+            messages=projected,
+            local_scope=local_scope,
+        )
+
+    async def _read_window(
+        self,
+        sessions: SessionService,
+        session: SessionRecord,
+        turn: SessionTurnRecord,
+    ) -> tuple[ExtractionMessage, ...]:
+        """准备和写回共用同一套来源校验、投影和字符预算。"""
         completed_id = self._require_completed_message(session, turn)
 
         messages = await sessions.list_messages_for_extraction(
             session.id,
+            context_id=turn.context_id,
             through_message_id=completed_id,
             required_message_ids=(turn.started_message_id, completed_id),
             limit=settings.memory_extractor_max_messages,
@@ -289,43 +338,19 @@ class MemoryExtractionService:
                 "source_turn_invalid", "轮次边界消息归属无效", retryable=False
             )
 
-        projected = tuple(self._project_message(message) for message in messages)
-        projected = self._limit_message_chars(projected, required_ids)
-        catalog = await self.memory_repo.get_catalog_snapshot(
-            turn.workspace_id,
-            turn.user_id,
-            limit=MEMORY_CATALOG_MAX_ITEMS + 1,
-        )
-        if catalog.space_id != job.space_id:
-            raise MemoryExtractionFailure("space_scope_invalid", "Job目标空间无效", retryable=False)
-        if len(catalog.entries) > MEMORY_CATALOG_MAX_ITEMS:
-            raise MemoryExtractionFailure("catalog_full", "Memory Catalog已满", retryable=False)
-
-        provider_id = job.payload.get("model_provider_id")
-        return ExtractionSource(
-            job_id=job.id,
-            space_id=job.space_id,
-            session_id=session.id,
-            turn_id=turn.id,
-            user_id=turn.user_id,
-            workspace_id=turn.workspace_id,
-            job_model=job.model,
-            provider_id=UUID(provider_id) if provider_id else None,
-            prompt_version=job.prompt_version or settings.memory_extractor_prompt_version,
-            mode=(job.payload or {}).get("mode", "active"),
-            catalog_version=catalog.catalog_version,
-            catalog_entries=catalog.entries,
-            messages=projected,
-        )
+        user_ids = tuple(message.id for message in messages if message.role == "user")
+        inputs = await sessions.extraction_user_inputs(session.id, turn.user_id, user_ids)
+        projected = tuple(self._project_message(message, inputs) for message in messages)
+        return self._limit_message_chars(projected, required_ids)
 
     async def apply(
         self,
-        job_id: UUID,
+        source: ExtractionSource,
         worker_id: str,
         result: MemoryExtractionResult,
     ) -> MemoryApplyResult:
-        """重新校验 Lease 和来源后，在一个同一数据库事务中幂等应用整批候选。"""
-        job = await self.job_repo.require_owned_lease(job_id, worker_id)
+        """重新校验 Lease 和来源后，在同一事务中幂等应用整批候选。"""
+        job = await self.job_repo.require_owned_lease(source.job_id, worker_id)
         if job.job_type != "extract" or job.session_id is None or job.turn_id is None:
             raise MemoryExtractionFailure("invalid_job", "提取Job引用不完整", retryable=False)
 
@@ -334,42 +359,70 @@ class MemoryExtractionService:
         turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
-        completed_id = self._require_completed_message(session, turn)
-        messages = await sessions.list_messages_for_extraction(
-            session.id,
-            through_message_id=completed_id,
-            required_message_ids=(turn.started_message_id, completed_id),
-            limit=settings.memory_extractor_max_messages,
-        )
-        required_ids = {turn.started_message_id, completed_id}
-        raw_messages_by_id = {message.id: message for message in messages}
-        if not required_ids.issubset(raw_messages_by_id):
-            raise MemoryExtractionFailure(
-                "source_boundary_missing",
-                "提取窗口缺少当前轮次起止消息",
-                retryable=False,
-            )
         if (
-            any(raw_messages_by_id[message_id].turn_id != turn.id for message_id in required_ids)
-            or raw_messages_by_id[turn.started_message_id].role != "user"
-            or raw_messages_by_id[completed_id].role != "assistant"
+            source.space_id != job.space_id
+            or source.session_id != session.id
+            or source.turn_id != turn.id
+            or source.user_id != turn.user_id
+            or source.workspace_id != turn.workspace_id
         ):
             raise MemoryExtractionFailure(
-                "source_turn_invalid",
-                "轮次边界消息归属无效",
-                retryable=False,
+                "source_scope_invalid", "提取任务与模型读取的来源不一致", retryable=False
             )
-        # 按 Prepare 相同的规则重建模型看到的消息窗口，候选只能引用这个窗口内的消息。
-        projected = tuple(self._project_message(message) for message in messages)
-        projected = self._limit_message_chars(projected, required_ids)
-        messages_by_id = {message.id: message for message in projected}
+        projected = await self._read_window(sessions, session, turn)
+        frozen_messages = {message.id: message for message in source.messages}
+        messages_by_id = {
+            message.id: message
+            for message in projected
+            if message.text.strip() and message == frozen_messages.get(message.id)
+        }
+        application_id = await sessions.application_id_for_turn(turn)
+        local_scope = MemoryScope.for_turn(session.id, turn.context_id, application_id)
 
         accepted: list[ExtractedMemory] = []
         rejected_candidates: list[dict[str, str]] = []
         for candidate in result.memories:
+            if candidate.session_only:
+                rejected_candidates.append(
+                    {"memory_key": candidate.memory_key, "reason": "session_only"}
+                )
+                continue
             if not set(candidate.source_message_ids).issubset(messages_by_id):
                 rejected_candidates.append(
                     {"memory_key": candidate.memory_key, "reason": "source_out_of_scope"}
+                )
+                continue
+            if local_scope == USER_SCOPE and candidate.type != "user":
+                rejected_candidates.append(
+                    {"memory_key": candidate.memory_key, "reason": "missing_local_scope"}
+                )
+                continue
+            if candidate.type != "user" and local_scope != source.local_scope:
+                rejected_candidates.append(
+                    {"memory_key": candidate.memory_key, "reason": "scope_changed"}
+                )
+                continue
+            if candidate.type in ("user", "feedback"):
+                # 只引用一条实际发言，拒绝跨发言拼接、旧轮次与助手转述。
+                quote = candidate.preference_quote
+                evidence = messages_by_id[candidate.source_message_ids[0]]
+                if (
+                    turn.origin != "user"
+                    or len(candidate.source_message_ids) != 1
+                    or not quote
+                    or not evidence.supports_quote(quote, turn.id)
+                ):
+                    rejected_candidates.append(
+                        {"memory_key": candidate.memory_key, "reason": "missing_user_evidence"}
+                    )
+                    continue
+            elif not any(
+                messages_by_id[message_id].turn_id == turn.id
+                for message_id in candidate.source_message_ids
+            ):
+                # 历史只能辅助核对，不能单凭旧记录把用户已删除的项目资料重新写入。
+                rejected_candidates.append(
+                    {"memory_key": candidate.memory_key, "reason": "missing_current_evidence"}
                 )
                 continue
             if self._contains_sensitive_candidate(candidate):
@@ -388,10 +441,19 @@ class MemoryExtractionService:
         if space is None or space.id != job.space_id:
             raise MemoryExtractionFailure("space_scope_invalid", "Job目标空间无效", retryable=False)
 
-        active_count = await self.memory_repo.count_active_items(
+        # 模型执行期间目录可能变化，持有空间锁后再按最新目录逐条预检。
+        catalog = await self.memory_repo.get_catalog_snapshot(
             turn.workspace_id,
             turn.user_id,
-            space.id,
+            limit=MEMORY_CATALOG_MAX_ITEMS + 1,
+            local_scope=None,
+        )
+        entries = {(entry.scope, entry.memory_key): entry for entry in catalog.entries}
+        baseline = {(entry.scope, entry.memory_key): entry for entry in source.catalog_entries}
+        # 再次确认已有事实只追加来源，不提升目录版本，也应阻止较早的任务反向覆盖。
+        keys = {candidate.memory_key for candidate in accepted}
+        newer_targets = await self.memory_repo.newer_extraction_targets(
+            turn.workspace_id, turn.user_id, job, keys,
         )
         created_ids: list[UUID] = []
         updated_ids: list[UUID] = []
@@ -400,33 +462,75 @@ class MemoryExtractionService:
         catalog_changed = False
 
         for candidate in accepted:
+            scope = USER_SCOPE if candidate.type == "user" else local_scope
+            if (scope, candidate.memory_key) in newer_targets:
+                rejected_candidates.append(
+                    {"memory_key": candidate.memory_key, "reason": "stale_item"}
+                )
+                continue
             item = await self.memory_repo.get_active_item_by_key(
                 turn.workspace_id,
                 turn.user_id,
                 candidate.memory_key,
+                scope=scope,
                 for_update=True,
             )
-            action = self._classify_candidate(item, candidate)
-            if action == "conflict":
-                rejected_candidates.append(
-                    {"memory_key": candidate.memory_key, "reason": "conflict"}
-                )
+            original = baseline.get((scope, candidate.memory_key))
+            action = self._classify_candidate(item, original, candidate)
+            if action in ("conflict", "stale_item"):
+                rejected_candidates.append({"memory_key": candidate.memory_key, "reason": action})
                 continue
-            if action == "create":
-                if active_count >= MEMORY_CATALOG_MAX_ITEMS:
+            body = candidate.body
+            if action == "update":
+                # 正文等价时只刷新目录，避免归一化比较改变原始排版或大小写。
+                body = item.body
+            if action == "append":
+                body = f"{item.body}\n\n{candidate.body}"
+                if len(body.encode("utf-8")) > MEMORY_BODY_MAX_BYTES:
                     rejected_candidates.append(
-                        {"memory_key": candidate.memory_key, "reason": "catalog_full"}
+                        {"memory_key": candidate.memory_key, "reason": "body_too_large"}
                     )
                     continue
-                item = await self.memory_repo.create_item(
-                    turn.workspace_id,
-                    turn.user_id,
-                    space=space,
+                if self._contains_sensitive_text(body):
+                    rejected_candidates.append(
+                        {"memory_key": candidate.memory_key, "reason": "sensitive_content"}
+                    )
+                    continue
+                action = "update"
+            if action != "noop":
+                # 新增和替代均从版本 1 开始。UUID 的文本等长，预检占位值不参与落库。
+                memory_id, version = NIL, 1
+                if action == "update":
+                    memory_id, version = item.id, item.version + 1
+                proposed = entries.copy()
+                proposed[scope, candidate.memory_key] = MemoryCatalogEntry(
+                    id=memory_id,
+                    version=version,
+                    scope=scope,
                     memory_key=candidate.memory_key,
                     memory_type=candidate.type,
                     name=candidate.name,
                     description=candidate.description,
-                    body=candidate.body,
+                )
+                snapshot = replace(catalog, entries=tuple(proposed.values()))
+                if RenderedMemoryCatalog.render(snapshot).over_budget:
+                    rejected_candidates.append(
+                        {"memory_key": candidate.memory_key, "reason": "catalog_full"}
+                    )
+                    continue
+                entries = proposed
+
+            if action == "create":
+                item = await self.memory_repo.create_item(
+                    turn.workspace_id,
+                    turn.user_id,
+                    space=space,
+                    scope=scope,
+                    memory_key=candidate.memory_key,
+                    memory_type=candidate.type,
+                    name=candidate.name,
+                    description=candidate.description,
+                    body=body,
                     source_kind="extracted",
                 )
                 revision = await self.memory_repo.create_revision(
@@ -439,7 +543,6 @@ class MemoryExtractionService:
                     run_id=job.id,
                 )
                 created_ids.append(item.id)
-                active_count += 1
                 catalog_changed = True
             elif action == "supersede":
                 # 规则 5：新事实明确推翻旧事实。active memory_key 存在部分唯一索引，
@@ -458,11 +561,12 @@ class MemoryExtractionService:
                     turn.workspace_id,
                     turn.user_id,
                     space=space,
+                    scope=scope,
                     memory_key=candidate.memory_key,
                     memory_type=candidate.type,
                     name=candidate.name,
                     description=candidate.description,
-                    body=candidate.body,
+                    body=body,
                     source_kind="extracted",
                 )
                 revision = await self.memory_repo.create_revision(
@@ -504,7 +608,7 @@ class MemoryExtractionService:
                     memory_type=candidate.type,
                     name=candidate.name,
                     description=candidate.description,
-                    body=candidate.body,
+                    body=body,
                 )
                 revision = await self.memory_repo.create_revision(
                     turn.workspace_id,
@@ -533,7 +637,10 @@ class MemoryExtractionService:
 
             # 每条来源消息记一条来源证据；重复投递时幂等跳过，摘录含敏感信息时不保存。
             for source_message_id in candidate.source_message_ids:
-                source_message = messages_by_id[source_message_id]
+                evidence = messages_by_id[source_message_id]
+                excerpt = evidence.text
+                if candidate.type in ("user", "feedback") and candidate.preference_quote:
+                    excerpt = candidate.preference_quote
                 await self.memory_repo.create_source_if_absent(
                     turn.workspace_id,
                     turn.user_id,
@@ -542,9 +649,9 @@ class MemoryExtractionService:
                     revision=revision,
                     source_kind="extracted",
                     session_id=session.id,
-                    turn_id=turn.id,
+                    turn_id=evidence.turn_id,
                     message_id=source_message_id,
-                    source_excerpt=self._safe_source_excerpt(source_message.content),
+                    source_excerpt=self._safe_source_excerpt(excerpt),
                 )
 
         if catalog_changed:
@@ -586,11 +693,16 @@ class MemoryExtractionService:
         return turn.completed_message_id
 
     @staticmethod
-    def _project_message(message: SessionMessage) -> ExtractionMessage:
-        """把会话消息投影成 Extractor 输入：只保留文本，工具结果压缩成一行摘要。"""
+    def _project_message(
+        message: SessionMessage,
+        inputs: dict[UUID, tuple[str, ...]],
+    ) -> ExtractionMessage:
+        """用户原文按提交边界分开，混入历史的通知、邮件和 Hook 不作用户证据。"""
+        if message.turn_id is None:
+            raise MemoryExtractionFailure("source_turn_invalid", "来源消息缺少轮次", retryable=False)
         if message.role == "user":
-            user_message = UserMessage.from_content(message.content)
-            return ExtractionMessage(message.id, "user", user_message.text)
+            texts = inputs.get(message.id, ())
+            return ExtractionMessage(message.id, "user", texts, message.turn_id)
         if message.role == "assistant":
             text_parts: list[str] = []
             if isinstance(message.content, list):
@@ -600,7 +712,8 @@ class MemoryExtractionService:
                         text_parts.append(str(block.get("text", "")))
             elif isinstance(message.content, str):
                 text_parts = [message.content]
-            return ExtractionMessage(message.id, "assistant", "\n".join(text_parts))
+            content = "\n".join(text_parts)
+            return ExtractionMessage(message.id, "assistant", content, message.turn_id)
         if message.role == "tool" and isinstance(message.content, dict):
             tool_name = str(message.content.get("tool_name") or "unknown")[:120]
             status = "error" if bool(message.content.get("is_error", False)) else "success"
@@ -612,8 +725,10 @@ class MemoryExtractionService:
                 message.id,
                 "tool",
                 f"tool={tool_name}; status={status}; summary={summary}",
+                message.turn_id,
+                truncated=len(output) > len(summary),
             )
-        return ExtractionMessage(message.id, message.role, "")
+        return ExtractionMessage(message.id, message.role, "", message.turn_id)
 
     @staticmethod
     def _limit_message_chars(
@@ -622,59 +737,94 @@ class MemoryExtractionService:
     ) -> tuple[ExtractionMessage, ...]:
         """按字符预算裁剪消息窗口，当前轮次的起止消息必定保留。"""
         limit = settings.memory_extractor_max_chars
-        if limit <= 0:
-            return tuple(message for message in messages if message.id in required_ids)
-
         required = [message for message in messages if message.id in required_ids]
         optional = [message for message in messages if message.id not in required_ids]
 
         # 必选消息平分预算，超出部分从开头截断。
-        required_budget = max(1, limit // max(1, len(required)))
+        required_budget = max(0, limit) // max(1, len(required))
         selected: dict[UUID, ExtractionMessage] = {}
         for message in required:
-            truncated = MemoryExtractionService._truncate_text(message.content, required_budget)
-            selected[message.id] = ExtractionMessage(message.id, message.role, truncated)
-        used = sum(len(message.content) for message in selected.values())
+            if len(message.text) <= required_budget:
+                selected[message.id] = message
+                continue
+            if isinstance(message.content, tuple):
+                # 仅保留预算内可见的原话，不把截断标记或分隔符算作引文的一部分。
+                visible: list[str] = []
+                remaining = required_budget
+                for text in reversed(message.content):
+                    if remaining <= 0:
+                        break
+                    if len(text) > remaining:
+                        # 截掉句首可能把“不要使用中文”变成“使用中文”，只保留下一句起的原文。
+                        offset = len(text) - remaining
+                        boundary = _SENTENCE_END.search(text, offset - 1)
+                        if boundary and boundary.end() < len(text):
+                            visible.append(text[boundary.end():])
+                        break
+                    visible.append(text)
+                    remaining -= len(text) + 2
+                content = tuple(reversed(visible))
+            else:
+                content = message.content[-required_budget:] if required_budget else ""
+            selected[message.id] = replace(message, content=content, truncated=True)
+        used = sum(len(message.text) for message in selected.values())
 
         # 剩余预算从最近的消息往前补；放不下的整条跳过，继续尝试更早、更短的消息。
         for message in reversed(optional):
             remaining = limit - used
             if remaining <= 0:
                 break
-            if len(message.content) > remaining:
+            if len(message.text) > remaining:
                 continue
             selected[message.id] = message
-            used += len(message.content)
+            used += len(message.text)
         # 沿用会话域按 sequence 读取的消息顺序。
         return tuple(selected[message.id] for message in messages if message.id in selected)
 
     @staticmethod
     def _classify_candidate(
         item: MemoryItemRecord | None,
+        original: MemoryCatalogEntry | None,
         candidate: ExtractedMemory,
-    ) -> str:
-        """判定候选对同 key 已有记忆的处理方式：create/noop/update/supersede/conflict。"""
-        if item is None:
+    ) -> Literal["create", "noop", "update", "append", "supersede", "conflict", "stale_item"]:
+        """按模型所见的同范围条目核验版本，其他主题的变化不影响本次写入。"""
+        if original is None:
+            if item is not None:
+                return "stale_item"
+            if candidate.supplements_existing or candidate.supersedes_existing:
+                return "conflict"
             return "create"
-        current = (item.memory_type, item.name, item.description, item.body)
-        proposed = (candidate.type, candidate.name, candidate.description, candidate.body)
-        if current == proposed:
-            return "noop"
+        if item is None or (item.id, item.version) != (original.id, original.version):
+            return "stale_item"
         if item.memory_type != candidate.type:
             return "conflict"
+        if candidate.supplements_existing and candidate.supersedes_existing:
+            return "conflict"
 
-        # 正文按归一化后的文本比较：新正文包含旧正文视为补充更新，
-        # 旧正文已包含新正文视为没有新信息。
-        current_body = MemoryExtractionService._normalize_comparable(item.body)
-        proposed_body = MemoryExtractionService._normalize_comparable(candidate.body)
-        if current_body == proposed_body or current_body in proposed_body:
-            return "update"
-        if proposed_body in current_body:
-            return "noop"
-        # 规则 5 与规则 6 的边界：正文矛盾时只有模型明确标记推翻意图才允许 supersede，
-        # 未标记的矛盾一律保守判 conflict，避免模糊输出覆盖用户数据。
-        if candidate.supersedes_existing:
+        current = " ".join(item.body.split())
+        proposed = " ".join(candidate.body.split())
+        if candidate.supplements_existing:
+            # 按整段去重。“使用中文”和“不要使用中文”存在子串关系，但不能共用证据。
+            existing = MemoryExtractionService._paragraphs(item.body)
+            delta = MemoryExtractionService._paragraphs(candidate.body)
+            if current == proposed or set(delta).issubset(existing):
+                return "noop"
+            if len(set(delta)) != len(delta):
+                return "conflict"
+            # 段间换行不参与匹配，避免跨段拼成一句，也无需逐对扫描所有段落。
+            old_text = "\n".join(existing)
+            new_text = "\n".join(delta)
+            if any(part in old_text for part in delta) or any(
+                part in new_text for part in existing
+            ):
+                return "conflict"
+            return "append"
+        if candidate.supersedes_existing and current != proposed:
             return "supersede"
+        if current == proposed:
+            if (item.name, item.description) == (candidate.name, candidate.description):
+                return "noop"
+            return "update"
         return "conflict"
 
     @staticmethod
@@ -735,5 +885,7 @@ class MemoryExtractionService:
         return marker + value[-(max_chars - len(marker)) :]
 
     @staticmethod
-    def _normalize_comparable(value: str) -> str:
-        return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    def _paragraphs(value: str) -> list[str]:
+        """忽略排版空白，保留路径、标识符及单位的大小写。"""
+        paragraphs = re.split(r"\n\s*\n", value.strip())
+        return [" ".join(text.split()) for text in paragraphs]

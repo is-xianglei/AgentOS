@@ -42,13 +42,15 @@ class EditTool(PydanticTool, Reconcilable):
     )
 
     async def run(self, args: EditInput, ctx: ToolContext) -> str:
-        sandbox = ctx.require_sandbox()
+        sandbox = ctx.require_disk()
         try:
             content = (await sandbox.read_file(args.file_path)).decode("utf-8", errors="replace")
         except SandboxFileNotFound as exc:
+            if ctx.disk is not None:
+                raise
             raise AgentException.message(exc.message) from exc
         except SandboxError as exc:
-            return sandbox_error_text(exc)
+            return sandbox_error_text(exc, ctx)
         if args.old_string not in content:
             raise AgentException.message(f"在文件中未找到匹配的字符串:\n{args.old_string[:100]}")
         count = content.count(args.old_string)
@@ -63,7 +65,7 @@ class EditTool(PydanticTool, Reconcilable):
         try:
             await sandbox.write_file(args.file_path, new_content.encode("utf-8"))
         except SandboxError as exc:
-            return sandbox_error_text(exc)
+            return sandbox_error_text(exc, ctx)
         replaced = count if args.replace_all else 1
         return f"已编辑文件: {args.file_path} (替换了 {replaced} 处)"
 

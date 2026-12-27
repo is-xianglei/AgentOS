@@ -5,6 +5,7 @@ Parquet 的编码解码、上传文件的解析都在 dataset/actions.py（数�
 """
 
 import dataclasses
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -32,6 +33,7 @@ from dataset.rows import (
     Row,
     parse_primary_key,
     row_pk,
+    version_primary_key,
 )
 from dataset.schemas import (
     ContractResult,
@@ -151,6 +153,11 @@ def public_review_status(status: str) -> str:
     return "approved" if status == "not_required" else status
 
 
+def _history_row_key(row: Row) -> frozenset[tuple[str, str]]:
+    """增量加列时旧行会补空值。倒推历史时忽略空列及列顺序，按目标版本的列定义补齐。"""
+    return frozenset((name, value) for name, value in row.items() if value is not None)
+
+
 class DatasetService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -250,6 +257,10 @@ class DatasetService:
                 primary_key=primary_key,
                 rows=(),
             )
+        is_latest = latest is not None and target.id == latest.id
+        target_key = primary_key
+        if dataset.kind == "curated" and not is_latest:
+            target_key = version_primary_key(target.columns, primary_key)
         base = DatasetContent(
             dataset_id=dataset.id,
             name=dataset.name,
@@ -261,7 +272,7 @@ class DatasetService:
             row_count=target.rowcount,
             review_status=target.review_status,
             columns=tuple(target.columns or dataset.columns or []),
-            primary_key=primary_key,
+            primary_key=target_key,
             total_rows=target.rowcount,
         )
         if dataset.kind != "curated":
@@ -269,7 +280,6 @@ class DatasetService:
             blob = loaded.data_blob if loaded is not None else None
             return dataclasses.replace(base, blob=blob)
         lake_columns = dict(dataset.lake_columns or {})
-        is_latest = latest is not None and target.id == latest.id
         if is_latest:
             rows = await lake.read_rows(
                 self.db, dataset.id, lake_columns, primary_key, offset=offset, limit=limit
@@ -288,17 +298,28 @@ class DatasetService:
         lake_columns: Mapping[str, str],
         primary_key: Sequence[str],
     ) -> list[Row]:
-        current = {
-            row_pk(row, primary_key): row
+        # 主键可能跨版本变化，无主键时同一行也可能出现多次，按完整行逐条撤回变更。
+        current = Counter(
+            _history_row_key(row)
             for row in await lake.read_rows(self.db, dataset.id, lake_columns, primary_key)
-        }
+        )
         for changeset in await self.repo.changesets_after(dataset.id, target.version_no):
             for change in await self.repo.changeset_rows(changeset.id):
-                if change.change_type == "added":
-                    current.pop(change.row_pk, None)
-                elif change.old_row is not None:
-                    current[change.row_pk] = dict(change.old_row)
-        return [current[key] for key in sorted(current)]
+                if change.new_row is not None:
+                    identity = _history_row_key(change.new_row)
+                    current[identity] -= 1
+                    if current[identity] == 0:
+                        del current[identity]
+                if change.old_row is not None:
+                    current[_history_row_key(change.old_row)] += 1
+        names = [str(column["name"]) for column in target.columns or []] or list(lake_columns)
+        target_key = version_primary_key(target.columns, primary_key)
+        rows: list[Row] = []
+        for identity in current.elements():
+            row = dict(identity)
+            rows.append({name: row.get(name) for name in names})
+        rows.sort(key=lambda row: row_pk(row, target_key))
+        return rows
 
     async def pin(self, dataset: DatasetRecord, *, approved_only: bool) -> DatasetVersionRecord | None:
         """试跑钉住的数据版本：成品数据集取最近一次已批准的版本。"""
@@ -357,6 +378,8 @@ class DatasetService:
         record.latest_version_id = version.id
         self.defer_version_event(record.id, version.id, "version_published")
         await self.db.flush()
+        # server_default/onupdate 字段可能在 flush 后处于过期状态；异步 ORM 禁止在响应组装时隐式懒加载。
+        await self.db.refresh(record)
         return record
 
     async def acquire_write_lock(self, workspace_id: UUID, dataset_id: UUID, owner: str) -> WriteLockGrant:

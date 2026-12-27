@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from dataset.models import (
     DatasetWriteLockRecord,
     PipelineRecord,
@@ -45,8 +46,9 @@ from dataset.tasks.service import (
     pipeline_task_refs,
     task_counts,
 )
+from datasource import service as datasource_service
 
-ENGINES = ("n8n", "python")
+ENGINES = ("n8n", "python", "sql")
 SCRIPT_VERSION_KEEP = 20
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _ATTESTATION_KEYS = ("column_definitions_hash", "execution_hash", "dry_run_id", "output_checksum")
@@ -92,9 +94,13 @@ class PipelineService:
             raise dataset_error("pipeline_not_found", "流水线不存在", {"pipeline_id": pipeline_id})
         return record
 
-    async def require_editor(self, workspace_id: UUID, user_id: UUID, record: PipelineRecord) -> None:
+    async def require_editor(
+        self, workspace_id: UUID, user_id: UUID, record: PipelineRecord
+    ) -> None:
         """照参考 pipeline_access_guard：所有者或管理员才能修改（P5）。"""
-        if record.created_by_user_id == user_id or await self.datasets.is_manager(workspace_id, user_id):
+        if record.created_by_user_id == user_id or await self.datasets.is_manager(
+            workspace_id, user_id
+        ):
             return
         raise dataset_error("dataset_permission_denied", "仅流水线创建者或工作区管理员可以修改")
 
@@ -233,8 +239,11 @@ class PipelineService:
         if engine not in ENGINES:
             raise dataset_error(
                 "validation_failed",
-                "仅支持创建 n8n 流水线或 Python 脚本流水线；系统自定义（canvas）流水线已下线。",
+                "仅支持创建 n8n、Python 脚本或 SQL 数据库流水线；"
+                "系统自定义（canvas）流水线已下线。",
             )
+        if engine == "sql" and definition.get("sql"):
+            await self._validate_sql_definition(workspace_id, user_id, definition)
         if await self.repo.name_taken(workspace_id, body.name):
             raise dataset_error("validation_failed", "已存在同名 Pipeline，请更换名称。")
         record = await self.repo.add(
@@ -289,7 +298,10 @@ class PipelineService:
                 )
             record.column_definitions = contract.normalize_definitions(body.column_definitions)
         if "definition" in fields and body.definition is not None:
-            record.definition = dict(body.definition)
+            new_definition = dict(body.definition)
+            if record.engine == "sql":
+                await self._validate_sql_definition(workspace_id, user_id, new_definition)
+            record.definition = new_definition
         if "domain" in fields and body.domain is not None:
             record.domain = body.domain or "通用"
         if "description" in fields and body.description is not None:
@@ -305,6 +317,29 @@ class PipelineService:
         record.updated_at = utc_now()
         await self.db.flush()
         return await self.view(record)
+
+    async def _validate_sql_definition(
+        self, workspace_id: UUID, user_id: UUID, definition: Mapping[str, Any]
+    ) -> None:
+        sql = dict(definition.get("sql") or {})
+        try:
+            data_source_id = UUID(str(sql.get("data_source_id")))
+        except (TypeError, ValueError) as exc:
+            raise dataset_error("validation_failed", "数据库流水线必须选择有效的数据源") from exc
+        if not str(sql.get("query") or "").strip():
+            raise dataset_error("validation_failed", "数据库流水线 SQL 不能为空")
+        provider = str(sql.get("provider") or "")
+        try:
+            source = await datasource_service.require_use(
+                self.db, workspace_id, user_id, data_source_id
+            )
+        except AgentException as exc:
+            raise dataset_error("validation_failed", exc.message) from exc
+        if provider and provider != source.source_type:
+            raise dataset_error("validation_failed", "所选数据库类型与数据源配置不一致")
+        sql["provider"] = source.source_type
+        sql["connection_version"] = source.connection_version
+        definition["sql"] = sql
 
     def _expire_attestation(self, record: PipelineRecord) -> None:
         """契约或执行内容变了，旧校验凭证作废（P3）。"""
@@ -410,7 +445,9 @@ class PipelineService:
 
     # -------------------------------------------------------------- 动作层上下文
 
-    async def context(self, workspace_id: UUID, user_id: UUID | None, pipeline_id: UUID) -> PipelineContext:
+    async def context(
+        self, workspace_id: UUID, user_id: UUID | None, pipeline_id: UUID
+    ) -> PipelineContext:
         """user_id 为 None 表示只读访问（如分页读试运行结果），否则要求所有者或管理员。"""
         record = await self.get(workspace_id, pipeline_id)
         if user_id is not None:
@@ -435,7 +472,9 @@ class PipelineService:
             target_columns=target[3],
         )
 
-    async def _target(self, record: PipelineRecord) -> tuple[str, bool, tuple[str, ...], tuple[str, ...]]:
+    async def _target(
+        self, record: PipelineRecord
+    ) -> tuple[str, bool, tuple[str, ...], tuple[str, ...]]:
         """产物数据集：已有则取其名称、主键与列，否则按参考命名「{流水线名} curated」。"""
         ids_by_pipeline = await self.dataset_repo.curated_by_pipeline([record.id])
         ids = ids_by_pipeline.get(record.id, [])
@@ -450,10 +489,18 @@ class PipelineService:
         )
 
     async def record_attestation(
-        self, workspace_id: UUID, user_id: UUID, pipeline_id: UUID, attestation: dict[str, Any] | None
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        pipeline_id: UUID,
+        attestation: dict[str, Any] | None,
     ) -> None:
         record = await self.get(workspace_id, pipeline_id, for_update=True)
         await self.require_editor(workspace_id, user_id, record)
+        if attestation and attestation.get("engine") == "sql":
+            current_hash = contract.execution_hash(record.definition, record.source_dataset_id)
+            if record.engine != "sql" or current_hash != attestation.get("execution_hash"):
+                raise dataset_error("conflict", "校验期间 SQL 或数据源已变更，请重新试运行")
         record.validation_attestation = attestation
 
     async def invalidate_attestation(self, workspace_id: UUID, pipeline_id: UUID) -> None:
@@ -534,7 +581,9 @@ class PipelineService:
             existing.owner = owner
             existing.acquired_at = now
             return
-        await self.dataset_repo.add(DatasetWriteLockRecord(lock_key=key, owner=owner, acquired_at=now))
+        await self.dataset_repo.add(
+            DatasetWriteLockRecord(lock_key=key, owner=owner, acquired_at=now)
+        )
 
     async def release_engine_lock(self, workspace_id: UUID, pipeline_id: UUID, owner: str) -> None:
         record = await self.repo.get(workspace_id, pipeline_id)
@@ -555,7 +604,9 @@ class PipelineService:
             finished_at=record.finished_at,
         )
 
-    async def runs(self, workspace_id: UUID, pipeline_id: UUID, limit: int) -> list[PipelineRunView]:
+    async def runs(
+        self, workspace_id: UUID, pipeline_id: UUID, limit: int
+    ) -> list[PipelineRunView]:
         if await self.repo.get(workspace_id, pipeline_id) is None:
             return []
         return [self.run_view(item) for item in await self.repo.runs(pipeline_id, limit)]
@@ -644,6 +695,13 @@ def require_runnable(context: PipelineContext, *, purpose: str) -> None:
         if not n8n_workflow_id(context.definition):
             raise dataset_error("validation_failed", f"试运行失败：{_N8N_UNGOVERNED}")
         return
+    if context.engine == "sql":
+        sql = context.definition.get("sql") or {}
+        if not sql.get("data_source_id") or not str(sql.get("query") or "").strip():
+            raise dataset_error(
+                "validation_failed", f"该数据库流水线缺少数据源或 SQL，无法{purpose}。"
+            )
+        return
     raise dataset_error("pipeline_retired", _RETIRED)
 
 
@@ -664,6 +722,13 @@ def publish_precheck(context: PipelineContext) -> None:
                 "validation_failed",
                 "Pipeline 校验失败，无法发布: "
                 "['缺少数据管家治理记录，无法发布。请删除后在数据管家重新新建该流水线。']",
+            )
+    elif context.engine == "sql":
+        sql = context.definition.get("sql") or {}
+        if not sql.get("data_source_id") or not str(sql.get("query") or "").strip():
+            raise dataset_error(
+                "validation_failed",
+                "Pipeline 校验失败，无法发布: ['数据库流水线必须配置数据源和只读 SQL。']",
             )
     else:
         raise dataset_error(
@@ -751,7 +816,9 @@ async def clone_pipeline(
     return await PipelineService(db).clone(workspace_id, user_id, pipeline_id, name, definition)
 
 
-async def next_clone_name(db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID) -> str:
+async def next_clone_name(
+    db: AsyncSession, workspace_id: UUID, user_id: UUID, pipeline_id: UUID
+) -> str:
     service = PipelineService(db)
     source = await service.get(workspace_id, pipeline_id)
     await service.require_editor(workspace_id, user_id, source)
@@ -764,7 +831,9 @@ async def acquire_engine_lock(
     await PipelineService(db).acquire_engine_lock(workspace_id, pipeline_id, owner, stale_seconds)
 
 
-async def release_engine_lock(db: AsyncSession, workspace_id: UUID, pipeline_id: UUID, owner: str) -> None:
+async def release_engine_lock(
+    db: AsyncSession, workspace_id: UUID, pipeline_id: UUID, owner: str
+) -> None:
     await PipelineService(db).release_engine_lock(workspace_id, pipeline_id, owner)
 
 
@@ -790,7 +859,9 @@ async def record_pipeline_attestation(
     await PipelineService(db).record_attestation(workspace_id, user_id, pipeline_id, attestation)
 
 
-async def invalidate_pipeline_attestation(db: AsyncSession, workspace_id: UUID, pipeline_id: UUID) -> None:
+async def invalidate_pipeline_attestation(
+    db: AsyncSession, workspace_id: UUID, pipeline_id: UUID
+) -> None:
     await PipelineService(db).invalidate_attestation(workspace_id, pipeline_id)
 
 
@@ -833,7 +904,9 @@ async def save_pipeline_script(
     )
 
 
-async def list_script_versions(db: AsyncSession, workspace_id: UUID, pipeline_id: UUID) -> ScriptVersionList:
+async def list_script_versions(
+    db: AsyncSession, workspace_id: UUID, pipeline_id: UUID
+) -> ScriptVersionList:
     return await PipelineService(db).script_versions(workspace_id, pipeline_id)
 
 

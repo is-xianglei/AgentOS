@@ -173,6 +173,18 @@ class PermissionRepository:
         await self.db.refresh(record)
         return record
 
+    async def soft_delete_tool_rules(self, tool_names: tuple[str, ...]) -> None:
+        """内置工具下架后，清理其工作区和会话级规则。"""
+        stmt = (
+            update(PermissionRuleRecord)
+            .where(
+                PermissionRuleRecord.tool_name.in_(tool_names),
+                PermissionRuleRecord.is_deleted.is_(False),
+            )
+            .values(is_deleted=True, deleted_at=datetime.now(UTC))
+        )
+        await self.db.execute(stmt)
+
     async def delete(self, rule_id: UUID) -> int:
         """软删除一条规则:标记 is_deleted / deleted_at,返回实际标记行数。
 

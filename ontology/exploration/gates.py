@@ -1,6 +1,6 @@
 """业务澄清的十道质量门：纯函数、确定性，不读数据库、不调模型。
 
-输入一份画布与当前 open 的问题，输出每道门的 blocking / advisory、总数与 ready。
+输入一份画布与澄清账本，输出每道门的 blocking / advisory、总数与 ready。
 ``ready = blocking_count == 0`` 才允许生成需求文档与草稿；force 的留痕在文档服务里做。
 """
 
@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ontology.exploration import canvas as canvas_ops
+from ontology.exploration.answer_gates import answered_question_issue
 
 GATE_DEFINITIONS: tuple[tuple[str, str, int], ...] = (
     ("scope", "业务边界", 0),
@@ -404,9 +405,14 @@ def evaluate_gates(
 
     # 9 疑问清零
     for question in questions:
-        if str(question.get("status") or "open") != "open":
-            continue
         kind = "blocking" if str(question.get("kind")) == "blocking" else "advisory"
+        status = str(question.get("status") or "open")
+        if status == "resolved" and kind == "blocking":
+            issue = answered_question_issue(data, question)
+            if issue:
+                issues["questions"]["blocking"].append(issue)
+        if status != "open":
+            continue
         issues["questions"][kind].append(
             {
                 "code": "exploration_question_open",

@@ -61,7 +61,12 @@ class OntologyRepository:
         return (await self.db.scalars(stmt)).first()
 
     async def get_domain(
-        self, workspace_id: UUID, domain_id: UUID, *, for_update: bool = False
+        self,
+        workspace_id: UUID,
+        domain_id: UUID,
+        *,
+        for_update: bool = False,
+        for_share: bool = False,
     ) -> OntologyDomainRecord | None:
         stmt = select(OntologyDomainRecord).where(
             OntologyDomainRecord.workspace_id == workspace_id,
@@ -69,14 +74,22 @@ class OntologyRepository:
         )
         if for_update:
             stmt = stmt.with_for_update()
+        elif for_share:
+            stmt = stmt.with_for_update(read=True)
         return (await self.db.scalars(stmt)).first()
 
     async def create_domain(
-        self, workspace_id: UUID, name: str, actor_user_id: UUID | None, description: str = ""
+        self,
+        workspace_id: UUID,
+        name: str,
+        actor_user_id: UUID | None,
+        description: str = "",
+        code: str | None = None,
     ) -> OntologyDomainRecord:
         record = OntologyDomainRecord(
             workspace_id=workspace_id,
             name=name,
+            code=code,
             description=description,
             created_by_user_id=actor_user_id,
         )
@@ -91,6 +104,7 @@ class OntologyRepository:
             stmt = stmt.where(
                 OntologyDomainRecord.name.ilike(pattern)
                 | OntologyDomainRecord.description.ilike(pattern)
+                | OntologyDomainRecord.code.ilike(pattern)
             )
         return list(await self.db.scalars(stmt.order_by(OntologyDomainRecord.name)))
 
@@ -136,6 +150,8 @@ class OntologyRepository:
         workspace_id: UUID,
         *,
         name: str | None,
+        description: str | None,
+        keyword: str | None,
         domain_id: UUID | None,
         offset: int,
         limit: int,
@@ -143,6 +159,13 @@ class OntologyRepository:
         stmt = select(OntologyRecord).where(OntologyRecord.workspace_id == workspace_id)
         if name:
             stmt = stmt.where(OntologyRecord.name.ilike(f"%{name}%"))
+        if description:
+            stmt = stmt.where(OntologyRecord.description.icontains(description, autoescape=True))
+        if keyword:
+            stmt = stmt.where(
+                OntologyRecord.name.icontains(keyword, autoescape=True)
+                | OntologyRecord.description.icontains(keyword, autoescape=True)
+            )
         if domain_id is not None:
             stmt = stmt.where(OntologyRecord.domain_id == domain_id)
         total = await self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
@@ -218,6 +241,23 @@ class OntologyRepository:
         if ontology_id is not None:
             stmt = stmt.where(OntologyVersionRecord.ontology_id == ontology_id)
         return {row.id: row.ontology_id for row in await self.db.execute(stmt)}
+
+    async def current_sentinel_definitions(self) -> list[tuple[UUID, UUID, list[dict[str, Any]]]]:
+        """后台扫描只读各本体当前发布的哨兵定义，归档后保留的发布指针不参与扫描。"""
+        version = OntologyVersionRecord
+        owner = OntologyRecord
+        stmt = (
+            select(owner.id, version.id, version.snapshot["sentinels"])
+            .join(version, version.id == owner.current_release_id)
+            .where(
+                owner.status == "published",
+                version.ontology_id == owner.id,
+                version.node_kind == "release",
+                version.lifecycle_status == "released",
+            )
+            .order_by(owner.id)
+        )
+        return [(oid, rid, items or []) for oid, rid, items in await self.db.execute(stmt)]
 
     async def release_details(
         self,

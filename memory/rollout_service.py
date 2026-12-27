@@ -37,8 +37,3 @@ class MemoryRolloutService:
     @classmethod
     def dream_enabled(cls, user_id: UUID) -> bool:
         return cls.is_enabled(user_id, "dream", settings.memory_dream_rollout_percent)
-
-    @staticmethod
-    def extraction_mode() -> str:
-        """返回应冻结到提取 Job 的执行模式。"""
-        return "shadow" if settings.memory_extraction_shadow_enabled else "active"

@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
@@ -207,7 +207,14 @@ class DatasetRepository:
         stmt = select(PipelineRecord).where(PipelineRecord.source_dataset_id.in_(set(dataset_ids)))
         return list(await self.db.scalars(stmt))
 
-    async def curated_by_producer(self, workspace_id: UUID, pipeline_id: UUID) -> list[DatasetRecord]:
+    async def curated_by_producer(
+        self,
+        workspace_id: UUID,
+        pipeline_id: UUID,
+        *,
+        output_key: str | None = None,
+        for_update: bool = False,
+    ) -> list[DatasetRecord]:
         stmt = (
             select(DatasetRecord)
             .where(
@@ -217,6 +224,13 @@ class DatasetRepository:
             )
             .order_by(DatasetRecord.id)
         )
+        if output_key is not None:
+            stmt = stmt.where(
+                or_(DatasetRecord.output_key.is_(None), DatasetRecord.output_key == output_key)
+            )
+        if for_update:
+            # 等待并发写入结束后必须读取锁定版本，不能沿用认领阶段的会话缓存。
+            stmt = stmt.with_for_update(key_share=True).execution_options(populate_existing=True)
         return list(await self.db.scalars(stmt))
 
     async def max_version_no(self, dataset_id: UUID) -> int:
@@ -376,11 +390,13 @@ class DatasetRepository:
     async def changeset_rows_by_pk(
         self, changeset_id: UUID, row_pks: Sequence[str]
     ) -> dict[str, DatasetChangesetRowRecord]:
+        """审核只编辑新版本的行。换主键时同一文本键还可能对应旧版本的删除明细。"""
         if not row_pks:
             return {}
         stmt = select(DatasetChangesetRowRecord).where(
             DatasetChangesetRowRecord.changeset_id == changeset_id,
             DatasetChangesetRowRecord.row_pk.in_(set(row_pks)),
+            DatasetChangesetRowRecord.change_type != "deleted",
         )
         return {record.row_pk: record for record in await self.db.scalars(stmt)}
 

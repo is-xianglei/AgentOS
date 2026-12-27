@@ -42,6 +42,13 @@ class OntologyDomainRecord(Base):
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
+        Index(
+            "uq_ontology_domains_active_workspace_code",
+            "workspace_id",
+            text("lower(code)"),
+            unique=True,
+            postgresql_where=text("is_deleted = false AND code IS NOT NULL"),
+        ),
         {"schema": "ontology", "comment": "本体业务领域表"},
     )
 
@@ -51,6 +58,9 @@ class OntologyDomainRecord(Base):
         comment="所属工作区ID（关联 workspaces.id 主键）",
     )
     name: Mapped[str] = mapped_column(String(64), comment="领域名称")
+    code: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, comment="领域编码，工作区内有效领域唯一；历史领域可为空"
+    )
     description: Mapped[str] = mapped_column(
         Text, default="", server_default="", comment="领域说明"
     )

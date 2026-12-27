@@ -4,6 +4,7 @@ from uuid import UUID
 from sqlalchemy import func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from harness.domain.messages import UserMessage
 from memory.models import (
     MemoryItemRecord,
     MemoryRevisionRecord,
@@ -32,18 +33,17 @@ class MemoryRecallRepository:
         user_id: UUID,
         turn_id: UUID,
         *,
-        session_id: UUID | None = None,
+        session_id: UUID,
     ) -> TurnMemoryContextRecord | None:
         """按可信租户边界读取已冻结的 Turn Memory Context。"""
         conditions = [
             SessionTurnRecord.id == turn_id,
+            SessionTurnRecord.session_id == session_id,
             SessionTurnRecord.workspace_id == workspace_id,
             SessionTurnRecord.user_id == user_id,
             SessionTurnRecord.is_deleted.is_(False),
             TurnMemoryContextRecord.is_deleted.is_(False),
         ]
-        if session_id is not None:
-            conditions.append(SessionTurnRecord.session_id == session_id)
         stmt = (
             select(TurnMemoryContextRecord)
             .join(
@@ -62,6 +62,7 @@ class MemoryRecallRepository:
         through_message_id: UUID,
         *,
         limit: int,
+        context_id: UUID | None = None,
     ) -> list[str]:
         """读取最近原始用户请求，不包含 Hook continuation、Recall 注入，
         也不包含队友消息触发的自动回合起始消息（那是队友消息摘要，不是用户的话）。"""
@@ -81,6 +82,7 @@ class MemoryRecallRepository:
             )
             .where(
                 SessionTurnRecord.session_id == session_id,
+                SessionTurnRecord.context_id == context_id,
                 SessionTurnRecord.workspace_id == workspace_id,
                 SessionTurnRecord.user_id == user_id,
                 SessionTurnRecord.origin == "user",
@@ -94,8 +96,14 @@ class MemoryRecallRepository:
             .order_by(SessionMessage.sequence.desc())
             .limit(limit)
         )
-        values = list(await self.db.scalars(stmt))
-        return [value for value in reversed(values) if isinstance(value, str)]
+        values = (await self.db.scalars(stmt)).all()
+        texts: list[str] = []
+        for value in reversed(values):
+            # 带附件的提问以中立块数组保存，选择器只需要正文。
+            text = UserMessage.from_content(value).text
+            if text.strip():
+                texts.append(text)
+        return texts
 
     async def get_catalog_revisions(
         self,
@@ -109,6 +117,8 @@ class MemoryRecallRepository:
         expected_pairs = [
             (MemoryRevisionRecord.memory_id == entry.id)
             & (MemoryRevisionRecord.revision == entry.version)
+            & (MemoryItemRecord.scope_kind == entry.scope.kind)
+            & (MemoryItemRecord.scope_id == entry.scope.target_id)
             for entry in entries
         ]
         stmt = (
@@ -119,9 +129,11 @@ class MemoryRecallRepository:
                 MemorySpaceRecord.workspace_id == workspace_id,
                 MemorySpaceRecord.user_id == user_id,
                 MemorySpaceRecord.is_deleted.is_(False),
+                MemoryItemRecord.status == "active",
+                MemoryItemRecord.is_deleted.is_(False),
+                MemoryItemRecord.version == MemoryRevisionRecord.revision,
                 or_(*expected_pairs),
             )
-            .execution_options(include_deleted=True)
         )
         records = list(await self.db.scalars(stmt))
         # 按入参 entries 的顺序返回，查不到的条目直接跳过。
@@ -207,16 +219,12 @@ class MemoryRecallRepository:
             (MemoryItemRecord.id == entry.id) & (MemoryItemRecord.version == entry.version)
             for entry in catalog_entries
         ]
+        entries_by_id = {entry.id: entry for entry in catalog_entries}
         searchable = func.lower(MemoryItemRecord.name + literal(" ") + MemoryItemRecord.description)
         similarity = func.similarity(searchable, query.lower()).label("trigram_similarity")
         stmt = (
             select(
                 MemoryItemRecord.id,
-                MemoryItemRecord.version,
-                MemoryItemRecord.memory_key,
-                MemoryItemRecord.memory_type,
-                MemoryItemRecord.name,
-                MemoryItemRecord.description,
                 similarity,
             )
             .join(MemorySpaceRecord, MemoryItemRecord.space_id == MemorySpaceRecord.id)
@@ -234,15 +242,8 @@ class MemoryRecallRepository:
         rows = (await self.db.execute(stmt)).all()
         return [
             MemoryLexicalCandidate(
-                entry=MemoryCatalogEntry(
-                    id=row[0],
-                    version=row[1],
-                    memory_key=row[2],
-                    memory_type=row[3],
-                    name=row[4],
-                    description=row[5],
-                ),
-                trigram_similarity=float(row[6] or 0),
+                entry=entries_by_id[row[0]],
+                trigram_similarity=float(row[1] or 0),
             )
             for row in rows
         ]
@@ -253,20 +254,20 @@ class MemoryRecallRepository:
         user_id: UUID,
         turn_id: UUID,
         *,
+        session_id: UUID,
         space_id: UUID | None,
         catalog_version: int,
         selected_revision_ids: list[UUID],
-        rendered_catalog: str,
         rendered_memories: str,
         selector_status: str,
         degraded_reason: str | None,
-        byte_count: int,
-    ) -> TurnMemoryContextRecord:
+    ) -> tuple[TurnMemoryContextRecord, bool]:
         """事务中锁定 Turn；并发冻结时返回最先成功写入的 Context。"""
         turn_stmt = (
             select(SessionTurnRecord)
             .where(
                 SessionTurnRecord.id == turn_id,
+                SessionTurnRecord.session_id == session_id,
                 SessionTurnRecord.workspace_id == workspace_id,
                 SessionTurnRecord.user_id == user_id,
                 SessionTurnRecord.is_deleted.is_(False),
@@ -278,20 +279,19 @@ class MemoryRecallRepository:
             raise RuntimeError("冻结Memory上下文时找不到可信交互轮次")
 
         # 持有 Turn 行锁后再查一次：并发冻结时后到者直接复用先写入的 Context。
-        existing = await self.get_context(workspace_id, user_id, turn_id)
+        existing = await self.get_context(workspace_id, user_id, turn_id, session_id=session_id)
         if existing is not None:
-            return existing
+            return existing, False
 
         context = TurnMemoryContextRecord(
             turn_id=turn_id,
             space_id=space_id,
             catalog_version=catalog_version,
             selected_revision_ids=[str(revision_id) for revision_id in selected_revision_ids],
-            rendered_catalog=rendered_catalog,
             rendered_memories=rendered_memories,
             selector_status=selector_status,
             degraded_reason=degraded_reason,
-            byte_count=byte_count,
+            byte_count=len(rendered_memories.encode("utf-8")),
         )
         self.db.add(context)
         # 第一次 flush 拿到 Context ID，再回填到 Turn 上。
@@ -299,4 +299,4 @@ class MemoryRecallRepository:
         turn.memory_context_id = context.id
         await self.db.flush()
         await self.db.refresh(context)
-        return context
+        return context, True

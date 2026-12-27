@@ -24,11 +24,9 @@ logger = logging.getLogger(__name__)
 
 
 def _recall(memory: FrozenMemory | None) -> MemoryRecall | None:
-    if memory is None:
+    if memory is None or not memory.rendered_memories:
         return None
-    return MemoryRecall(
-        instruction=memory.rendered_catalog, message_prefix=memory.rendered_memories
-    )
+    return MemoryRecall(message_prefix=memory.rendered_memories)
 
 
 class BuiltinMemoryProvider(MemoryProvider):
@@ -39,7 +37,7 @@ class BuiltinMemoryProvider(MemoryProvider):
         self.models = models
 
     async def recall(self, turn: TurnRef) -> MemoryRecall | None:
-        """读取或冻结本轮的召回结果：目录进系统指令，正文进本轮用户消息前缀。"""
+        """读取或冻结本轮的召回结果，仅将命中的正文交给主代理。"""
         memory = await self.recall_runner.get_or_create_context(
             turn.workspace_id,
             turn.user_id,
@@ -85,7 +83,6 @@ class BuiltinMemoryProvider(MemoryProvider):
                 "session_id": str(turn.session_id),
                 "turn_id": str(turn.turn_id),
                 "job_id": str(job.id),
-                "mode": (job.payload or {}).get("mode"),
             },
         )
         return MemoryWriteTicket(turn=turn, ref=str(job.id))

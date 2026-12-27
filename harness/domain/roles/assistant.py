@@ -1,10 +1,4 @@
-"""主 Agent 角色：把一个回合的运行态组装成发给模型的 Context。
-
-系统提示的段序按易失性单调排列：恒定文案 → 环境 → Memory 规则 → skills 目录 →
-可委派 Agent 目录 → Team 成员名单 → 会话指令 → Memory 目录 → Plan Mode 指令。最易失的段放在末尾，
-其前的稳定前缀才能跨回合复用提示缓存。角色不做 I/O：目录、记忆、Plan 正文、工作目录与日期
-都由运行时读好后传进来。
-"""
+"""主代理只组装中立输入。运行时提供日期、目录、记忆、计划和本次业务快照。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,67 +7,69 @@ from datetime import date
 from core.context_usage import ContextCategory
 from harness.domain.context import Context, PromptBlock, ToolSpec
 from harness.domain.memory import MemoryRecall
-from harness.domain.messages import Message, UserMessage
+from harness.domain.messages import Message, ToolResult, UserMessage
+from harness.domain.prompts.application import APPLICATION_WORKSPACE_GUIDANCE, plan_release_spec
 from harness.domain.prompts.lead import (
     DELEGATE_CATALOG_HEADER,
+    EDIT_GUIDANCE,
+    FINAL_GUIDANCE,
     LEAD_SYSTEM_PROMPT,
-    MEMORY_CATALOG_HEADER,
+    QUESTION_GUIDANCE,
     SKILLS_CATALOG_HEADER,
+    TEXT_QUESTION_GUIDANCE,
+    TOOL_GUIDANCE,
     render_environment,
 )
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
-from harness.domain.prompts.plan_mode import render_plan_mode_instructions
+from harness.domain.prompts.plan_mode import plan_agent_spec, render_plan_mode_instructions
+from harness.domain.prompts.subagents import VERIFICATION_RESULT_GUIDANCE
 from harness.domain.prompts.team import TEAM_ROSTER_HEADER
+from harness.domain.review import APPLICATION_WORKSPACE_TOOLS
 
 
 @dataclass(frozen=True)
 class Assistant:
-    """主 Agent 一个回合的组装输入；系统指令按回合冻结，消息与工具按轮传入。
+    """目录在回合内复用。plan_content 为 None 表示普通模式，空串表示尚未写入。"""
 
-    字段按易失性从低到高声明，与系统提示的分段顺序一致。段是否加载取决于真实状态
-    （目录是否为空、会话是否带指令），不靠在消息里搜关键词。
-    memory 只用 instruction（记忆目录）；message_prefix 由会话加载按本轮起始消息 ID 拼进
-    messages，角色不再重复拼接。plan_content 为 None 表示不在 Plan Mode，空串表示计划尚未写入。
-    """
-
-    cwd: str
     today: date
     skills_catalog: str | None = None
-    # 可委派的自建 Agent 目录；只有未绑定自建 Agent 的默认 Agent 会传入。
     delegate_catalog: str | None = None
-    # Team 会话的成员名单（成员名与角色）；整个会话不变，只有 Team 会话的回合会传入。
     team_roster: str | None = None
     session_prompt: str | None = None
+    context_prompt: str | None = None
+    context_limits: str | None = None
+    context_material: str | None = None
     memory: MemoryRecall | None = None
     plan_content: str | None = None
 
-    def instruction(self) -> tuple[PromptBlock, ...]:
-        """组装带缓存断点的系统指令块。
-
-        两个断点：稳定段末尾一个（跨回合复用），Memory 目录末尾一个（供同一回合内多轮工具
-        迭代复用完整系统指令）。Plan 正文随计划编辑而变，属易失段，不设断点，以免击穿前两段的
-        缓存前缀。断点如何落成各家 SDK 形状由客户端编码决定，不支持缓存的 provider 忽略该标志。
-        """
-        # 段文案多以换行结尾（如 LEAD_SYSTEM_PROMPT），拼接前逐段 strip，保证段间恰好一个空行。
-        stable = tuple((key, text.strip()) for key, text in self._stable_sections())
+    def instruction(
+        self, tool_names: frozenset[str], *, final: bool = False,
+    ) -> tuple[PromptBlock, ...]:
+        """在稳定段末尾设置缓存断点，最新计划和收尾限制置于其后。"""
+        sections = self._stable_sections(tool_names)
+        stable = tuple((key, text.strip()) for key, text in sections)
         stable_text = "\n\n".join(text for _, text in stable)
         blocks = [PromptBlock(text=stable_text, cache_breakpoint=True, sections=stable)]
-        catalog = self.memory.instruction if self.memory is not None else None
-        if catalog and catalog.strip():
-            memory_text = f"{MEMORY_CATALOG_HEADER}\n{catalog.strip()}".strip()
-            blocks.append(
-                PromptBlock(
-                    text=memory_text,
-                    cache_breakpoint=True,
-                    sections=((ContextCategory.MEMORY, memory_text),),
-                )
-            )
         if self.plan_content is not None:
-            blocks.append(PromptBlock(text=render_plan_mode_instructions(self.plan_content)))
+            plan = render_plan_mode_instructions(self.plan_content, tool_names)
+            blocks.append(PromptBlock(text=plan))
+        if final:
+            blocks.append(PromptBlock(text=FINAL_GUIDANCE))
         return tuple(blocks)
 
-    def context(self, messages: Sequence[Message], tools: Sequence[ToolSpec]) -> Context[None]:
-        """本轮调用的 Context：本回合冻结的系统指令、本轮消息与本轮可见工具。"""
+    def context(
+        self, messages: Sequence[Message], tools: Sequence[ToolSpec], *, final: bool = False,
+    ) -> Context[None]:
+        """动态材料随本次调用计入预算，不写入历史或摘要，也不提升为系统指令。"""
+        visible: list[ToolSpec] = []
+        if not final:
+            for spec in tools:
+                if self.plan_content is not None and spec.name == "Agent":
+                    spec = plan_agent_spec(spec)
+                elif self.plan_content is not None and spec.name == "application_ontology_releases":
+                    spec = plan_release_spec(spec)
+                visible.append(spec)
+        names = frozenset(spec.name for spec in visible)
         prefix = self.memory.message_prefix if self.memory is not None else None
         recalled_memory = None
         if prefix and any(
@@ -82,32 +78,56 @@ class Assistant:
             for message in messages
         ):
             recalled_memory = prefix
+        current = tuple(messages)
+        if self.context_material:
+            current += (UserMessage(text=self.context_material),)
+        instruction = self.instruction(names, final=final)
+        if final and any(
+            isinstance(message, ToolResult)
+            and message.tool_name == "Agent"
+            and message.arguments.get("agent_type") == "verification"
+            for message in messages
+        ):
+            # 收尾时已移除 Agent 工具描述，保留解读既有验收回执所需的规则。
+            instruction = (*instruction, PromptBlock(text=VERIFICATION_RESULT_GUIDANCE))
         return Context(
-            instruction=self.instruction(),
-            messages=tuple(messages),
-            tools=tuple(tools),
+            instruction=instruction,
+            messages=current,
+            tools=tuple(visible),
             recalled_memory=recalled_memory,
         )
 
     def final_context(self, messages: Sequence[Message]) -> Context[None]:
-        """轮次耗尽后的收尾调用：同一份系统指令，不带工具，迫使模型直接作答。"""
-        return self.context(messages, ())
+        """轮次耗尽时只保留结论所需的事实和约束。"""
+        return self.context(messages, (), final=True)
 
-    def _stable_sections(self) -> list[tuple[ContextCategory, str]]:
-        """保留段的归属，统计用量时沿用发送给模型的拼接顺序和缓存断点。"""
+    def _stable_sections(self, names: frozenset[str]) -> list[tuple[ContextCategory, str]]:
+        """操作提示与工具可见性一致，规划和无工具收尾仍保留会话限制。"""
         system = ContextCategory.SYSTEM_PROMPT
         sections = [
             (system, LEAD_SYSTEM_PROMPT),
-            (system, render_environment(self.cwd, self.today)),
+            (system, render_environment(self.today, names)),
             (system, MEMORY_TRUST_RULES),
         ]
-        if self.skills_catalog and self.skills_catalog.strip():
+        if names:
+            sections.append((system, TOOL_GUIDANCE))
+            question = QUESTION_GUIDANCE if "AskUserQuestion" in names else TEXT_QUESTION_GUIDANCE
+            sections.append((system, question))
+        if names.intersection({"Write", "Edit"}):
+            sections.append((system, EDIT_GUIDANCE))
+        if self.plan_content is None and APPLICATION_WORKSPACE_TOOLS <= names:
+            sections.append((system, APPLICATION_WORKSPACE_GUIDANCE))
+        if "Skill" in names and self.skills_catalog and self.skills_catalog.strip():
             catalog = f"{SKILLS_CATALOG_HEADER}\n{self.skills_catalog.strip()}"
             sections.append((ContextCategory.SKILLS, catalog))
-        if self.delegate_catalog and self.delegate_catalog.strip():
+        if self.plan_content is None and "Agent" in names and self.delegate_catalog:
             sections.append((system, f"{DELEGATE_CATALOG_HEADER}\n{self.delegate_catalog.strip()}"))
-        if self.team_roster and self.team_roster.strip():
+        if "SendMessage" in names and self.team_roster:
             sections.append((system, f"{TEAM_ROSTER_HEADER}\n{self.team_roster.strip()}"))
         if self.session_prompt and self.session_prompt.strip():
             sections.append((system, self.session_prompt))
+        if names and self.plan_content is None and self.context_prompt:
+            sections.append((system, self.context_prompt))
+        elif self.context_limits:
+            sections.append((system, self.context_limits))
         return sections

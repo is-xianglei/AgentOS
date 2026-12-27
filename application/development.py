@@ -1,13 +1,13 @@
 """在独立的 Cube 开发沙箱中准备应用，生成与 HMR 隔离的候选预览。"""
 
 import asyncio
-import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from uuid import UUID, uuid7
 
-from application import actions
+from application.runtime_versions import RUNTIME_SDK_VERSIONS
+from application.sandbox_assets import CONTROL, runtime_files
 from harness.app.sandbox import SandboxConfig
 from harness.app.sandbox_port import SandboxDriver
 from harness.domain.sandbox import (
@@ -17,7 +17,7 @@ from harness.domain.sandbox import (
     FileWrite,
     OutputCursor,
     SandboxError,
-    SandboxGone,
+    SandboxMisconfigured,
     SandboxRef,
     SandboxUser,
 )
@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 APPLICATION_DIRECTORY = "/workspace/application"
 MAX_PREVIEW_BYTES = 32 * 1024 * 1024
-type Progress = Callable[[str, SandboxRef | None, UUID | None], Awaitable[None]]
+type Progress = Callable[[str, SandboxRef | None], Awaitable[None]]
 type LogOutput = Callable[[str, UUID, CommandProgress], Awaitable[None]]
 _LOG_POLL_BYTES = 64 * 1024
 _DIAGNOSTIC_OUTPUT_CHARS = 32_000
@@ -75,38 +75,26 @@ async def prepare_development(
     application_id: UUID,
     workspace_id: UUID,
     token: UUID,
-    ref: SandboxRef | None,
-    command_id: UUID | None,
-    source: bytes | None,
+    source: bytes,
     progress: Progress,
     version_id: UUID,
     sdk_version: str,
     sdk_hash: str,
-    offline: bool | None = None,
+    protected_files: tuple[str, ...],
     log_output: LogOutput | None = None,
 ) -> bytes:
-    """优先复用当前版本的沙箱。仅在确认丢失时重建，连接超时不能视为丢失。"""
+    """每次构建使用全新实例，只装入已保存的完整工程和对应的 SDK。"""
     capabilities = driver.capabilities
     if driver.name != "cube" or not capabilities.isolated or not capabilities.user_switch:
         raise DevelopmentError("sandbox_unsupported", "应用开发需要支持用户隔离的 Cube 沙箱")
-    if ref is not None:
-        if ref.driver != driver.name:
-            raise DevelopmentError("sandbox_driver_mismatch", "应用沙箱与当前驱动不匹配")
-        try:
-            ref = await driver.resume(ref)
-            return await _build_preview(
-                driver,
-                config,
-                ref,
-                command_id,
-                progress,
-                offline=False,
-                log_output=log_output,
-            )
-        except SandboxGone:
-            logger.info("应用开发沙箱已丢失，按草稿重建，应用 ID=%s", application_id)
-
-    await progress("creating_sandbox", None, None)
+    egress = config.spec.egress
+    offline = not (egress.allow_internet or egress.allow_out)
+    try:
+        files = await asyncio.to_thread(runtime_files, sdk_version, sdk_hash, protected_files)
+    except SandboxMisconfigured as exc:
+        raise DevelopmentError("runtime_assets_invalid", exc.message) from exc
+    files.append(FileWrite(f"{CONTROL}/source.zip", source))
+    await progress("creating_sandbox", None)
     labels = {
         "agentos-application-deployment": config.deployment_tag,
         "agentos-application": str(application_id),
@@ -116,7 +104,7 @@ async def prepare_development(
     }
     ref = await driver.create(config.spec.labelled(labels))
     try:
-        await progress("initializing", ref, None)
+        await progress("initializing", ref)
     except BaseException:
         # 认领已过期或任务被取消，尚未登记的沙箱由创建方释放。
         try:
@@ -125,30 +113,42 @@ async def prepare_development(
             logger.exception("释放未登记的开发沙箱失败，应用 ID=%s", application_id)
         raise
 
-    sdk = await asyncio.to_thread(actions.sdk_archive, sdk_version)
-    if hashlib.sha256(sdk).hexdigest() != sdk_hash:
-        raise DevelopmentError("sdk_mismatch", "运行 SDK 与模板发布版不匹配")
-    files = [
-        FileWrite(
-            "/workspace/application.py", (actions.TEMPLATE_ROOT / "application.py").read_bytes()
-        ),
-        FileWrite("/workspace/runtime-sdk.zip", sdk),
-    ]
-    if source is not None:
-        files.append(FileWrite("/workspace/source.zip", source))
+    await initialize_project(driver, config, ref, files, application_id, version_id, sdk_version)
+    return await _build_preview(
+        driver,
+        config,
+        ref,
+        progress,
+        offline=offline,
+        log_output=log_output,
+    )
+
+
+async def initialize_project(
+    driver: SandboxDriver,
+    config: SandboxConfig,
+    ref: SandboxRef,
+    files: list[FileWrite],
+    application_id: UUID,
+    version_id: UUID,
+    sdk_version: str,
+) -> None:
+    """构建与独立验收用同一入口解包已保存的源码、安装 SDK 并保护平台文件。"""
     await driver.write_files(ref, files, run_as=None)
     # 管理身份只在全新镜像上初始化目录和权限，后续所有项目命令均降权。
+    command = [
+        "python3",
+        "-I",
+        "-S",
+        f"{CONTROL}/application.py",
+        "prepare",
+        str(application_id),
+        str(version_id),
+        RUNTIME_SDK_VERSIONS[sdk_version],
+    ]
     result = await driver.exec(
         ref,
-        [
-            "python3",
-            "-I",
-            "/workspace/application.py",
-            "prepare",
-            str(application_id),
-            str(version_id),
-            sdk_version,
-        ],
+        command,
         run_as=None,
         cwd="/workspace",
         deadline_seconds=config.exec_timeout_seconds,
@@ -159,15 +159,6 @@ async def prepare_development(
             "应用源码初始化失败，请检查模板与受保护文件",
             phase="initializing",
         )
-    return await _build_preview(
-        driver,
-        config,
-        ref,
-        None,
-        progress,
-        offline=source is None if offline is None else offline,
-        log_output=log_output,
-    )
 
 
 async def _run_step(
@@ -262,22 +253,13 @@ async def _vite_ready(
     return False
 
 
-async def _ensure_vite(
+async def _start_vite(
     driver: SandboxDriver,
     config: SandboxConfig,
     ref: SandboxRef,
-    command_id: UUID | None,
     progress: Progress,
     log_output: LogOutput | None,
-) -> UUID:
-    if command_id is not None:
-        await progress("starting_dev_server", ref, command_id)
-        if await _vite_ready(driver, ref, command_id, config.exec_timeout_seconds, log_output):
-            return command_id
-        status = await driver.inspect_command(ref, command_id)
-        if status is not None and not status.state.terminal:
-            await driver.stop_command(ref, command_id, reason="requested")
-
+) -> None:
     spec = CommandSpec(
         command_id=uuid7(),
         script="deno task dev",
@@ -285,8 +267,7 @@ async def _ensure_vite(
         run_as=SandboxUser.AGENT,
         timeout_seconds=config.max_timeout_seconds,
     )
-    # 先登记命令 ID，启动后进程中断时其他节点依然能找回开发服务器。
-    await progress("starting_dev_server", ref, spec.command_id)
+    await progress("starting_dev_server", ref)
     status = await driver.start_command(ref, spec)
     if status.state.terminal or not await _vite_ready(
         driver, ref, spec.command_id, config.exec_timeout_seconds, log_output
@@ -307,20 +288,18 @@ async def _ensure_vite(
             stdout=output.stdout[-_DIAGNOSTIC_OUTPUT_CHARS:],
             stderr=output.stderr[-_DIAGNOSTIC_OUTPUT_CHARS:],
         )
-    return spec.command_id
 
 
 async def _build_preview(
     driver: SandboxDriver,
     config: SandboxConfig,
     ref: SandboxRef,
-    command_id: UUID | None,
     progress: Progress,
     *,
     offline: bool,
     log_output: LogOutput | None,
 ) -> bytes:
-    await progress("installing_dependencies", ref, command_id)
+    await progress("installing_dependencies", ref)
     install = "deno install --cached-only --frozen" if offline else "deno install --frozen"
     await _run_step(
         driver,
@@ -332,8 +311,8 @@ async def _build_preview(
         "installing_dependencies",
         log_output,
     )
-    command_id = await _ensure_vite(driver, config, ref, command_id, progress, log_output)
-    await progress("checking", ref, command_id)
+    await _start_vite(driver, config, ref, progress, log_output)
+    await progress("checking", ref)
     await _run_step(
         driver,
         ref,
@@ -345,7 +324,7 @@ async def _build_preview(
         log_output,
     )
 
-    await progress("building_frontend", ref, command_id)
+    await progress("building_frontend", ref)
     # 用户正在查看的成功预览已独立保存。清空旧输出，防止空构建复用上次的文件。
     cleanup = await driver.exec(
         ref,
@@ -366,12 +345,12 @@ async def _build_preview(
         "building_frontend",
         log_output,
     )
-    await progress("packaging", ref, command_id)
+    await progress("packaging", ref)
     await _run_step(
         driver,
         ref,
         config,
-        "python3 -I /workspace/application.py pack",
+        f"python3 -I -S {CONTROL}/application.py pack",
         "packaging_failed",
         "应用预览打包失败",
         "packaging",

@@ -12,7 +12,6 @@ from api.deps import (
     get_context_window_estimator,
     get_model_resolver,
 )
-from core.errors import AgentException
 from core.responses import ApiResponse, ok
 from core.sse import sse_response
 from harness.app.agent_service import AgentService
@@ -62,35 +61,18 @@ async def send_message(
     agent_service: AgentServiceDep,
     *, db: DatabaseSession,
 ):
-    # 链路起点日志：只记提问字符数，正文可能含敏感内容，严禁入日志。
+    routing = await session_scripts.SessionService(db).resolve_message_routing(
+        payload, current_user.id, workspace_id
+    )
+    target = routing.target
     logger.info(
         "收到用户提问",
         extra={
             "session_id": payload.session_id,
-            "agent_id": payload.agent_id,
-            "workflow_id": payload.workflow_id,
+            "execution_type": target.type if target else "system",
+            "execution_id": target.id if target else None,
             "prompt_chars": len(payload.content),
         },
-    )
-    if payload.agent_id is not None and payload.workflow_id is not None:
-        raise AgentException.message("同一次请求不能同时指定Agent和Workflow", status_code=400)
-    if payload.team_definition_id is not None and (
-        payload.agent_id is not None or payload.workflow_id is not None
-    ):
-        raise AgentException.message("同一次请求不能同时指定Team和Agent或Workflow", status_code=400)
-    # 已有会话的写权限与「不能切换 Agent / Workflow / Team」、新会话 Workflow 的前置校验是一个读取操作；
-    # 分发判据是「请求体的 workflow_id 或会话已锁定的 workflow_id」：会话锁定后前端不再带 workflow_id，
-    # 只看请求体会让第二轮静默退回普通 Agent 路径且不报错。
-    effective_workflow_id = await session_scripts.check_message_target(
-        db,
-        session_scripts.MessageRequest(
-            session_id=payload.session_id,
-            user_id=current_user.id,
-            workspace_id=workspace_id,
-            agent_id=payload.agent_id,
-            workflow_id=payload.workflow_id,
-            team_definition_id=payload.team_definition_id,
-        ),
     )
 
     # 只透传客户端显式提交的模型选项，未提交的项由 Service 沿用会话已保存的值；
@@ -103,8 +85,6 @@ async def send_message(
 
     application_context = None
     if payload.application_context is not None:
-        if effective_workflow_id is not None:
-            raise AgentException.message("工作流会话不能接收应用页面快照")
         application_context = payload.application_context.model_dump(mode="json")
 
     # 发言准入在返回 SSE 前完成；后台执行由本进程启动，与本次连接解耦，客户端断开只停止跟随，不取消执行。
@@ -114,9 +94,10 @@ async def send_message(
         payload.session_id,
         payload.content,
         artifact_ids=payload.artifact_ids,
-        agent_id=payload.agent_id,
-        workflow_id=effective_workflow_id,
-        team_definition_id=payload.team_definition_id,
+        agent_id=target.id if target and target.type == "agent" else None,
+        workflow_id=target.id if target and target.type == "workflow" else None,
+        team_definition_id=target.id if target and target.type == "team" else None,
+        routing=routing,
         model_options=model_options,
         client_input_id=payload.client_input_id,
         application_context=application_context,
@@ -174,6 +155,8 @@ async def get_active_turn(
         status=state.status,
         executing=state.executing,
         last_event_offset=state.last_event_offset,
+        context_window=state.context_window,
+        context_compacted=state.context_compacted,
     )
     return ok(data, request)
 
@@ -313,7 +296,22 @@ async def archive_session(
     return ok(session, request)
 
 
-@router.patch("/{session_id}", summary="重命名会话", response_model=ApiResponse[SessionResponse])
+@router.get("/{session_id}", summary="读取会话设置", response_model=ApiResponse[SessionResponse])
+async def get_session(
+    session_id: UUID,
+    request: Request,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    *,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    service = session_scripts.SessionService(db)
+    session = await service.require_read_access(session_id, current_user.id, workspace_id)
+    data = await service.response(session, current_user.id, workspace_id)
+    return ok(data, request)
+
+
+@router.patch("/{session_id}", summary="修改会话设置", response_model=ApiResponse[SessionResponse])
 async def rename_session(
     session_id: UUID,
     payload: SessionRenameRequest,

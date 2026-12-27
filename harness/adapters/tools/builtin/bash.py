@@ -14,13 +14,13 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 from harness.adapters.tools.builtin.shell_policy import check_shell_command
+from harness.domain.prompts.sandbox import BASH_BACKGROUND_OPTION, BASH_DESCRIPTION
 from harness.domain.sandbox import (
     CommandNotFound,
     CommandState,
     CommandView,
     OutputCursor,
     SandboxError,
-    render_backgrounded,
     render_command,
     render_output,
 )
@@ -44,8 +44,10 @@ SHELL_BINDABLE_PROFILES: frozenset[ToolProfile] = frozenset(
 SHELL_CALLABLE_PROFILES: frozenset[ToolProfile] = SHELL_BINDABLE_PROFILES | {"delegate"}
 
 
-def sandbox_error_text(exc: SandboxError) -> str:
-    """沙箱基础设施错误给模型的文本：回合继续，模型可以稍后重试或换做法。"""
+def sandbox_error_text(exc: SandboxError, ctx: ToolContext | None = None) -> str:
+    """会话沙箱沿用文本回执，开发卷错误交回工作区统一处理，防止账本误记成功。"""
+    if ctx is not None and ctx.disk is not None:
+        raise exc
     return f"error: {exc.message}"
 
 
@@ -59,9 +61,7 @@ async def reconcile_command(ctx: ToolContext) -> Reconciliation:
         return Reconciliation.unknown()
     if view is None or view.state is CommandState.LAUNCHING:
         return Reconciliation.not_applied()
-    if view.state.terminal:
-        return Reconciliation.applied(ToolOutput.ok(render_command(view)))
-    return Reconciliation.applied(ToolOutput.ok(render_backgrounded(view)))
+    return Reconciliation.applied(ToolOutput.ok(render_command(view, ctx)))
 
 
 class BashInput(BaseModel):
@@ -71,9 +71,7 @@ class BashInput(BaseModel):
         ge=1,
         description="执行期限(秒);省略时取系统默认值,超过上限按上限。到期命令被终止",
     )
-    run_in_background: bool = Field(
-        default=False, description="为 true 时立即转后台、不等待结果,完成后会通知你"
-    )
+    run_in_background: bool = Field(default=False, description=BASH_BACKGROUND_OPTION)
     cwd: str | None = Field(
         default=None, description="会话沙箱内的工作目录,默认会话工作区;相对路径按工作区解析"
     )
@@ -81,10 +79,7 @@ class BashInput(BaseModel):
 
 class BashTool(PydanticTool, Reconcilable):
     name = "Bash"
-    description = (
-        "在会话沙箱里执行 shell 命令。同一会话的命令共享一个工作区,文件在多次调用之间保留。"
-        "等待一段时间仍未结束的命令自动转后台,完成后会通知你;可用 BashOutput 查看输出、BashStop 停止。"
-    )
+    description = BASH_DESCRIPTION
     input_model = BashInput
     policy = tool_policy(
         "Bash",
@@ -108,15 +103,15 @@ class BashTool(PydanticTool, Reconcilable):
             )
             return f"error: {verdict.reason}"
         try:
-            view = await ctx.require_sandbox().run_command(
+            view = await ctx.require_disk().run_command(
                 args.command,
                 cwd=args.cwd,
                 timeout_seconds=args.timeout,
                 background=args.run_in_background,
             )
         except SandboxError as exc:
-            return sandbox_error_text(exc)
-        return render_command(view)
+            return sandbox_error_text(exc, ctx)
+        return render_command(view, ctx)
 
     async def reconcile(self, arguments: dict[str, Any], ctx: ToolContext) -> Reconciliation:
         return await reconcile_command(ctx)

@@ -274,19 +274,28 @@ def _project_links(
             )
 
 
+def object_label_fields(object_type: Mapping[str, Any]) -> list[str]:
+    """按快照顺序返回候选显示名字段，主键单独兜底。"""
+    primary = object_type.get("primary_key")
+    fields: list[str] = []
+    for prop in object_type.get("properties") or []:
+        name = str(prop.get("name") or "") if isinstance(prop, Mapping) else ""
+        if name and name != primary and (name.endswith("_name") or name in {"name", "title"}):
+            fields.append(name)
+    return fields
+
+
 def object_label(
     object_type: Mapping[str, Any] | None, key: str, properties: Mapping[str, Any]
 ) -> str:
     """实例的可读标签：优先 xx_name / title / name 属性，否则用主键值或实例 key。"""
     if object_type is None:
         return key
+    for name in object_label_fields(object_type):
+        value = properties.get(name)
+        if isinstance(value, str) and value:
+            return value
     primary = object_type.get("primary_key")
-    for prop in object_type.get("properties") or []:
-        name = str(prop.get("name")) if isinstance(prop, Mapping) else ""
-        if name and name != primary and (name.endswith("_name") or name in {"name", "title"}):
-            value = properties.get(name)
-            if isinstance(value, str) and value:
-                return value
     value = properties.get(str(primary)) if primary else None
     return str(value) if value not in (None, "") else key
 

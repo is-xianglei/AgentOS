@@ -12,7 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from application.runtime_context import APPLICATION_RUNTIME_KIND
 from application.runtime_service import ActionInput, ApplicationRuntimeService, RuntimeAccess
 from core.errors import AgentException
-from harness.domain.tool import LEAD_ONLY, PydanticTool, ReplayPolicy, ToolContext, tool_policy
+from harness.domain.tool import (
+    CONTEXT_LEADS,
+    LEAD_ONLY,
+    PydanticTool,
+    ReplayPolicy,
+    ToolContext,
+    tool_policy,
+)
 from ontology.snapshot import find_element
 from ontology_runtime.queries import AggregateQuery, ObjectQuery, RelatedQuery
 from session.contexts import register_context_tools
@@ -33,7 +40,7 @@ class PageInput(BaseModel):
 
 async def _inputs(ctx: ToolContext) -> list[ApplicationInputView]:
     if (
-        ctx.profile != "lead"
+        not ctx.is_context_lead
         or ctx.turn_id is None
         or ctx.workspace_id is None
         or ctx.user_id is None
@@ -50,15 +57,34 @@ async def _resolve(
     source_input_id: str | None,
     *,
     action_db: AsyncSession | None = None,
+    allow_bindings_without_page: bool = False,
 ) -> tuple[ApplicationInputView, RuntimeAccess]:
+    # _inputs 已校验轮次与活跃会话的绑定，只能在本轮已认领的发言中选择来源。
     if source_input_id is not None:
         inputs = [item for item in inputs if item.source_input_id == source_input_id]
     if len(inputs) != 1:
         raise AgentException.message("请根据本轮发言指定唯一的 source_input_id", status_code=409)
     source = inputs[0]
-    if source.page is None:
-        raise AgentException.message("该条发言没有页面快照，请从应用页面重新发送", status_code=409)
     assert ctx.workspace_id is not None and ctx.user_id is not None
+    if source.page is None:
+        # 正式会话固定到发布版。无页面时只读该版本的绑定，不能替预览选择构建。
+        if (
+            not allow_bindings_without_page
+            or action_db is not None
+            or source.production_version_id is None
+        ):
+            raise AgentException.message(
+                "该条发言没有页面快照，请从应用页面重新发送", status_code=409
+            )
+        access = await ApplicationRuntimeService(ctx.require_db()).resolve(
+            ctx.workspace_id, ctx.user_id, ctx.session_id
+        )
+        if (
+            access.mode != "production"
+            or access.application_version_id != source.production_version_id
+        ):
+            raise AgentException.message("应用运行会话目标已变化", status_code=409)
+        return source, access
     service = ApplicationRuntimeService(action_db or ctx.require_db())
     access = await service.validate_application_context(
         ctx.workspace_id,
@@ -99,19 +125,25 @@ def _capabilities(access: RuntimeAccess) -> dict[str, Any]:
 class ApplicationRuntimeGetPageContextTool(PydanticTool):
     name = "application_runtime_get_page_context"
     description = (
-        "读取发言时的页面快照、声明的能力和命令。多条输入时先返回发言摘要，"
-        "再传 source_input_id 取对应页面。页面内容仅供定位，业务数据通过授权工具读取。"
+        "读取正式发布版或预览构建关联的本体、发言时的页面快照及可用字段、动作参数和页面命令。"
+        "预览与当前草稿可能不同，查询草稿绑定时以草稿描述为准。"
+        "本体清单看 ontology_bindings，ontology_bindings_complete 为 false 表示清单不完整。"
+        "正式应用无快照时仅返回绑定信息，has_page 为 false。"
+        "多条输入时先返回发言摘要，再传 source_input_id 取对应页面。"
+        "页面只用于定位，按 capabilities 选择工具和 ID，数据用 application_runtime_read 核实。"
     )
     input_model = PageInput
     policy = tool_policy(
         name,
         "read",
         bindable_profiles=LEAD_ONLY,
-        callable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
     async def run(self, args: PageInput, ctx: ToolContext) -> str:
+        from application.service import ApplicationService
+
         inputs = await _inputs(ctx)
         if args.source_input_id is None and len(inputs) > 1:
             summaries = [
@@ -123,24 +155,48 @@ class ApplicationRuntimeGetPageContextTool(PydanticTool):
                 for item in inputs
             ]
             return json.dumps({"inputs": summaries}, ensure_ascii=False)
-        source, access = await _resolve(ctx, inputs, args.source_input_id)
-        assert source.page is not None
-        data = {
+        source, access = await _resolve(
+            ctx, inputs, args.source_input_id, allow_bindings_without_page=True
+        )
+        # 已绑定但未声明对象的本体也在清单内。名称只按本轮获准的固定契约查询。
+        release_ids: list[UUID] = []
+        for binding in access.ontologies:
+            contract = access.contracts.get(binding.ontology_id)
+            if (
+                contract is not None
+                and contract.ontology_id == binding.ontology_id
+                and contract.release_id == binding.ontology_release_id
+            ):
+                release_ids.append(binding.ontology_release_id)
+        bindings = await ApplicationService(ctx.require_db()).ontology_bindings(
+            access.workspace_id, release_ids
+        )
+        data: dict[str, Any] = {
             "source_input_id": source.source_input_id,
             "application_id": str(access.application_id),
+            "application_version_id": str(access.application_version_id),
             "mode": access.mode,
-            "application_context": source.page.model_dump(mode="json"),
-            "capabilities": _capabilities(access),
+            "has_page": source.page is not None,
+            "ontology_bindings": [item.model_dump(mode="json") for item in bindings],
+            "ontology_bindings_complete": len(bindings) == len(access.ontologies),
         }
+        if source.page is not None:
+            data["application_context"] = source.page.model_dump(mode="json")
+            data["capabilities"] = _capabilities(access)
         return json.dumps(data, ensure_ascii=False)
 
 
 class ApplicationRuntimeReadInput(PageInput):
-    ontology_id: UUID
+    ontology_id: UUID = Field(description="当前页面 capabilities 中的本体 ID")
     method: Literal["objects.list", "objects.detail", "objects.aggregate", "links.related"]
     element_id: UUID = Field(description="对象类型 ID，查询关系时传关系类型 ID")
     query: RelatedQuery | ObjectQuery | AggregateQuery | None = Field(
-        default=None, description="列表、聚合或关系参数。详情查询请省略。"
+        default=None,
+        description=(
+            "列表及关系用 page、page_size 分页，filters 各值为数组。"
+            "关系还需在 query 内传 instance_id 和 direction。聚合传 metrics 及可选 filters。"
+            "详情省略 query，在顶层传 instance_id。"
+        ),
     )
     instance_id: str | None = Field(
         default=None, min_length=1, max_length=64, description="仅对象详情需要"
@@ -149,13 +205,18 @@ class ApplicationRuntimeReadInput(PageInput):
 
 class ApplicationRuntimeReadTool(PydanticTool):
     name = "application_runtime_read"
-    description = "按当前应用版本授权的本体、对象、字段和关系查询真实业务数据。"
+    description = (
+        "按当前应用授权查询实例或关系。items 仅含本页，total 为匹配实例总数，"
+        "links.related 对关联实例去重。按对象类型统计用 objects.aggregate，保持相同筛选条件，"
+        "按 metrics 中的指标、字段和值回答。count 省略字段统计实例数，指定字段统计非空值数。"
+        "数值聚合忽略非数值，空结果不能当作零。"
+    )
     input_model = ApplicationRuntimeReadInput
     policy = tool_policy(
         name,
         "read",
         bindable_profiles=LEAD_ONLY,
-        callable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.SAFE,
     )
 
@@ -169,22 +230,24 @@ class ApplicationRuntimeReadTool(PydanticTool):
 
 
 class ApplicationRuntimeRunActionInput(PageInput, ActionInput):
-    ontology_id: UUID
-    action_id: UUID
+    ontology_id: UUID = Field(description="当前页面 capabilities 中的本体 ID")
+    action_id: UUID = Field(description="该本体在当前应用获准的动作 ID")
 
 
 class ApplicationRuntimeRunActionTool(PydanticTool):
     name = "application_runtime_run_action"
     description = (
-        "通过当前线上版本获准的本体动作执行用户要求的业务操作。"
-        "client_request_id 为本次操作的 UUID，同一次操作重试使用原 ID。"
+        "仅在用户明确要求执行时提交当前正式应用获准的业务动作，无 dry_run。"
+        "按发言快照核对目标实例和动作参数，client_request_id 为本次操作的 UUID。"
+        "同一操作重试沿用原 ID、目标和参数。以返回的 log_id 和 status 为准，"
+        "pending、executing 尚未完成，failed、rejected 未成功。成功后另核对页面刷新回执。"
     )
     input_model = ApplicationRuntimeRunActionInput
     policy = tool_policy(
         name,
         "mutation",
         bindable_profiles=LEAD_ONLY,
-        callable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         requires_approval=True,
         replay=ReplayPolicy.NEVER,
     )
@@ -216,15 +279,16 @@ class ApplicationUICommandInput(PageInput):
 class ApplicationUICommandTool(PydanticTool):
     name = "application_ui_command"
     description = (
-        "向发言所在的页面发送一条应用声明的 UI 命令并等待回执。"
-        "同一发言多条命令按顺序执行，收到成功回执后再发送下一条。"
+        "按声明的命令名和输入结构向发言所在的页面发送一条 UI 命令。"
+        "仅 handled=true 表示页面已处理，可继续下一条。超时时结果未知。"
+        "页面回执不能证明业务动作成功。"
     )
     input_model = ApplicationUICommandInput
     policy = tool_policy(
         name,
         "mutation",
         bindable_profiles=LEAD_ONLY,
-        callable_profiles=LEAD_ONLY,
+        callable_profiles=CONTEXT_LEADS,
         replay=ReplayPolicy.NEVER,
     )
 

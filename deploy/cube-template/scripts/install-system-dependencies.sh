@@ -45,6 +45,14 @@ missing=""
 command -v python3 >/dev/null 2>&1 || missing="$missing python3"
 command -v git >/dev/null 2>&1 || missing="$missing git"
 command -v rg >/dev/null 2>&1 || missing="$missing ripgrep"
+[ -x /usr/bin/chown ] || missing="$missing coreutils"
+if [ ! -x /usr/bin/mount ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        missing="$missing mount"
+    else
+        missing="$missing util-linux"
+    fi
+fi
 
 if [ -n "$missing" ]; then
     if command -v apt-get >/dev/null 2>&1; then
@@ -66,6 +74,13 @@ if [ -n "$missing" ]; then
     fi
 fi
 
+for utility in mount chown; do
+    if [ ! -x "/usr/bin/$utility" ]; then
+        executable=$(command -v "$utility")
+        ln -s "$executable" "/usr/bin/$utility"
+    fi
+    [ -x "/usr/bin/$utility" ]
+done
 git --version
 rg --version | head -n 1
 python3 -c 'import sys; assert sys.version_info >= (3, 8), sys.version; print(sys.version)'

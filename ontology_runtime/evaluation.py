@@ -4,6 +4,7 @@
 """
 
 import hashlib
+import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -12,11 +13,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid7
 
-from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontology import snapshot as snap
+from ontology.errors import ontology_error
 from ontology.expression import ExpressionError, evaluate, evaluate_bool
 from ontology.models import OntologyRecord, OntologyVersionRecord
 from ontology.sentinels import (
@@ -31,6 +32,7 @@ from ontology.sentinels import (
 )
 from ontology.service import OntologyService
 from ontology_runtime.action_engine import ActionEngine, ActionRequest, view_of
+from ontology_runtime.cdc import CdcService
 from ontology_runtime.models import (
     OntologySentinelFiringRecord,
     OntologySentinelMatchRecord,
@@ -41,6 +43,7 @@ from ontology_runtime.triggers import MAX_CASCADE_DEPTH, SentinelTrigger
 from ontology_runtime.views import firing_view
 
 PATTERN_EVENT_BATCH = 2000
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class EvaluationOutcome:
     evaluated: int
     fired: int
     external: tuple[ExternalEffect, ...] = ()
+    errors: int = 0
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,7 @@ class _Run:
     external: list[ExternalEffect] = field(default_factory=list)
     evaluated: int = 0
     fired: int = 0
+    errors: int = 0
 
 
 def utc_now() -> datetime:
@@ -142,9 +147,19 @@ class SentinelEvaluator:
         enabled = [item for item in sentinels if item.enabled]
         kind = event.event_kind
         if kind in {"scheduled_scan", "dynamic_activation", "builtin_activation"}:
+            dynamic = kind == "dynamic_activation" or (
+                kind == "scheduled_scan" and event.definition_revision is not None
+            )
             return [
-                item for item in enabled
-                if item.id == event.sentinel_id and item.enable_generation == event.enable_generation
+                item
+                for item in enabled
+                if item.dynamic == dynamic
+                and item.id == event.sentinel_id
+                and item.enable_generation == event.enable_generation
+                and (
+                    event.definition_revision is None
+                    or event.definition_revision == item.definition_revision
+                )
             ]
         if kind == "release_activation":
             return [item for item in enabled if item.definition.get("trigger_mode") != "on_pattern"]
@@ -166,20 +181,46 @@ class SentinelEvaluator:
                 selected.append(item)
         return selected
 
-    async def process(self, event: SentinelTrigger) -> EvaluationOutcome:
+    async def process(
+        self, event: SentinelTrigger, *, lease_id: UUID | None = None
+    ) -> EvaluationOutcome:
         """取得本体行锁后复查发布、重投与扫描轮次，避免 run_on_all 在 ACK 丢失后重复执行。"""
         ontology = await self.ontologies.find_ontology_by_id(event.ontology_id, for_update=True)
-        if ontology is None or ontology.current_release_id != event.release_id:
+        if (
+            ontology is None
+            or ontology.status == "archived"
+            or ontology.current_release_id != event.release_id
+        ):
             return EvaluationOutcome(0, 0)
+        if lease_id is not None:
+            # 锁顺序与退役、删除和死信重放一致。持锁期间恢复器跳过长评估，崩溃后由数据库释放。
+            active = await self.repo.lock_cdc(
+                event.id, statuses=("processing",), lease_id=lease_id
+            )
+            if active is None:
+                return EvaluationOutcome(0, 0)
         if await self.db.get(OntologySentinelFiringRecord, event.id) is not None:
             return EvaluationOutcome(0, 0)
         release = await self.ontologies.get_version(ontology, event.release_id)
         if event.event_kind == "scheduled_scan":
-            runtime = await self.repo.sentinel_runtime(
-                release.id, str(event.sentinel_id), for_update=True
-            )
+            if event.definition_revision is None:
+                runtime = await self.repo.sentinel_runtime(
+                    release.id, str(event.sentinel_id), for_update=True
+                )
+            else:
+                runtime = await self.repo.dynamic_sentinel(
+                    ontology.id, str(event.sentinel_id), for_update=True
+                )
+                if (
+                    runtime is None
+                    or runtime.bound_release_id != release.id
+                    or runtime.retired_at is not None
+                    or runtime.definition_revision != event.definition_revision
+                ):
+                    return EvaluationOutcome(0, 0)
             if (
                 runtime is None
+                or runtime.ontology_id != ontology.id
                 or not runtime.enabled
                 or runtime.enable_generation != event.enable_generation
                 or runtime.last_scanned_at != event.last_scanned_at
@@ -205,15 +246,30 @@ class SentinelEvaluator:
                     "dynamic_activation": "manual",
                     "builtin_activation": "manual",
                 }.get(item.event_kind, "on_change")
+                pattern_trigger = "schedule" if item.event_kind == "scheduled_scan" else "on_change"
                 now = utc_now()
                 for sentinel in self._selected(item, sentinels):
                     run.evaluated += 1
-                    await self._evaluate_one(
-                        ontology, release, sentinel, item.cascade_depth, trigger, "on_change", now, run
+                    firing = await self._evaluate_one(
+                        ontology,
+                        release,
+                        sentinel,
+                        item.cascade_depth,
+                        trigger,
+                        pattern_trigger,
+                        now,
+                        run,
                     )
+                    if firing is None:
+                        continue
+                    if firing.status == "error" or (firing.status == "skipped" and firing.error):
+                        run.errors += 1
+                    for result in firing.action_results or []:
+                        if result.get("status") == "failed":
+                            run.errors += 1
             await self.db.flush()
             current, run.followups = run.followups, []
-        return EvaluationOutcome(run.evaluated, run.fired, tuple(run.external))
+        return EvaluationOutcome(run.evaluated, run.fired, tuple(run.external), run.errors)
 
     async def _evaluate_one(
         self,
@@ -294,7 +350,7 @@ class SentinelEvaluator:
             firings.append(firing)
         await self.db.flush()
         for followup in run.followups:
-            followup.defer(self.db)
+            await CdcService(self.db).enqueue(followup)
         return firings, run
 
     async def _views(
@@ -837,45 +893,84 @@ def filter_by_condition(
 # ====================================================================== 定时扫描
 
 
+def _scan_due(
+    definition: Mapping[str, Any], last_scanned_at: datetime | None, now: datetime
+) -> bool:
+    # 缺席模式需要在没有新事件时检查窗口，一并交给定时扫描。
+    if not definition.get("on_schedule") and definition.get("trigger_mode") != "on_pattern":
+        return False
+    try:
+        interval = max(15, int(definition.get("scan_interval_seconds") or 300))
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.warning(
+            "哨兵扫描间隔无效，跳过本轮扫描，哨兵ID=%s，异常=%s",
+            definition.get("id"),
+            type(exc).__name__,
+        )
+        return False
+    return last_scanned_at is None or (now - last_scanned_at).total_seconds() >= interval
+
+
 async def enqueue_scheduled_scans(db: AsyncSession, now: datetime) -> int:
     """到期的哨兵按上次成功扫描时间生成去重键，提交后交给 JetStream。"""
-    from ontology.models import OntologyRecord as Ontology
-
-    ontologies = list(await db.scalars(select(Ontology).where(Ontology.current_release_id.is_not(None))))
     repo = OntologyRuntimeRepository(db)
+    cdc = CdcService(db)
     created = 0
-    for ontology in ontologies:
-        release = await db.get(OntologyVersionRecord, ontology.current_release_id)
-        if release is None:
+    releases = await OntologyService(db).current_sentinel_releases()
+    for release in releases:
+        if not release.sentinels:
             continue
-        runtimes = await repo.sentinel_runtimes(release.id)
-        for definition in snap.normalize_snapshot(release.snapshot)["sentinels"]:
+        runtimes = await repo.sentinel_runtimes(release.release_id)
+        for definition in release.sentinels:
             runtime = runtimes.get(str(definition.get("id")))
-            if runtime is None or not runtime.enabled:
+            if runtime is None or not runtime.enabled or runtime.ontology_id != release.ontology_id:
                 continue
-            pattern = definition.get("trigger_mode") == "on_pattern"
-            if not definition.get("on_schedule") and not pattern:
+            if not _scan_due(definition, runtime.last_scanned_at, now):
                 continue
-            interval = max(15, int(definition.get("scan_interval_seconds") or 300))
-            last = runtime.last_scanned_at
-            if last is not None and last + timedelta(seconds=interval) > now:
-                continue
-            SentinelTrigger(
-                ontology_id=ontology.id,
-                release_id=release.id,
+            event = SentinelTrigger(
+                ontology_id=release.ontology_id,
+                release_id=release.release_id,
                 event_kind="scheduled_scan",
                 sentinel_id=str(runtime.sentinel_id),
                 enable_generation=runtime.enable_generation,
-                last_scanned_at=last,
-            ).defer(db)
+                last_scanned_at=runtime.last_scanned_at,
+            )
+            if await cdc.enqueue(event):
+                created += 1
+    owners = {item.release_id: item.ontology_id for item in releases}
+    for record in await repo.scheduled_dynamic_sentinels(list(owners)):
+        release_id = record.bound_release_id
+        if release_id is None or owners.get(release_id) != record.ontology_id:
+            continue
+        if not _scan_due(record.definition, record.last_scanned_at, now):
+            continue
+        event = SentinelTrigger(
+            ontology_id=record.ontology_id,
+            release_id=release_id,
+            event_kind="scheduled_scan",
+            sentinel_id=str(record.sentinel_id),
+            enable_generation=record.enable_generation,
+            definition_revision=record.definition_revision,
+            last_scanned_at=record.last_scanned_at,
+        )
+        if await cdc.enqueue(event):
             created += 1
     return created
 
 
-async def run_sentinels_manually(db: AsyncSession, workspace_id: UUID, ontology_id: UUID) -> ManualRunOutcome:
+async def run_sentinels_manually(
+    db: AsyncSession,
+    workspace_id: UUID,
+    ontology_id: UUID,
+    expected_release_id: UUID | None = None,
+) -> ManualRunOutcome:
     """手动触发当前发布的全部启用哨兵；锁本体行，与消息触发的评估串行。"""
     ontologies = OntologyService(db)
     ontology = await ontologies.get_ontology(workspace_id, ontology_id, for_update=True)
+    if ontology.status == "archived":
+        raise ontology_error("release_context_changed", "本体已归档，无法手动触发哨兵")
+    if expected_release_id is not None and expected_release_id != ontology.current_release_id:
+        raise ontology_error("release_context_changed", "当前发布已变化，请刷新后再手动触发")
     release = await ontologies.require_release(ontology)
     firings, run = await SentinelEvaluator(db).run_manual(ontology, release)
 
@@ -903,5 +998,6 @@ async def schedule_scans(db: AsyncSession) -> int:
 
 async def cleanup_runtime_events(db: AsyncSession) -> int:
     repo = OntologyRuntimeRepository(db)
-    now = utc_now()
-    return await repo.cleanup_events(now - timedelta(days=7), 1_000_000)
+    before = utc_now() - timedelta(days=7)
+    await repo.prune_completed_cdc(before)
+    return await repo.cleanup_events(before, 1_000_000)

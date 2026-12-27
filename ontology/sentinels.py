@@ -13,6 +13,17 @@ from ontology.expression import ExpressionError, evaluate, evaluate_bool
 from ontology.snapshot import display_name
 
 CANDIDATE_CAP = 5000
+EFFECT_RULE_TYPES = frozenset(
+    {
+        "update_property",
+        "create_object",
+        "create_link",
+        "delete_link",
+        "webhook",
+        "notification",
+        "function",
+    }
+)
 _TEMPLATE = re.compile(r"\{\{\s*([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\}\}")
 _WHOLE_TEMPLATE = re.compile(r"^\{\{(.+)\}\}$")
 _PARAM_TEMPLATE = re.compile(r"\{\{\s*(\w+)\s*\}\}")
@@ -271,6 +282,42 @@ def action_target_alias(sentinel: Mapping[str, Any], action: Mapping[str, Any]) 
     return None
 
 
+def action_rule_error(action: Mapping[str, Any]) -> str | None:
+    """按计划器实际读取的 config.type 判断，单独的校验条件不会产生执行效果。"""
+    name = display_name(action)
+    rules = action.get("rules")
+    if not isinstance(rules, list):
+        rules = []
+    has_effect = False
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            return f"动作「{name}」的规则格式无效"
+        if not rule.get("enabled", True):
+            continue
+        config = rule.get("config")
+        if not isinstance(config, Mapping):
+            return f"动作「{name}」缺少执行规则配置"
+        kind = config.get("type")
+        if kind == "validation":
+            continue
+        if not isinstance(kind, str) or kind not in EFFECT_RULE_TYPES:
+            return f"动作「{name}」的执行规则类型无效"
+        has_effect = True
+        if kind == "create_object":
+            if not config.get("target_object_type_id"):
+                return f"动作「{name}」的创建对象规则缺少目标对象类型"
+            mappings = config.get("property_mappings")
+            if not isinstance(mappings, list) or not mappings:
+                return f"动作「{name}」的创建对象规则缺少属性映射"
+            for item in mappings:
+                prop = item.get("target_property") if isinstance(item, Mapping) else None
+                if not isinstance(prop, str) or not prop.strip():
+                    return f"动作「{name}」的创建对象规则缺少目标属性"
+    if not has_effect:
+        return f"动作「{name}」至少需要一条已启用的执行规则，验证规则不能单独执行"
+    return None
+
+
 def validate_action(
     action: Mapping[str, Any],
     target: InstanceView | None,
@@ -278,12 +325,17 @@ def validate_action(
     functions: Mapping[str, Mapping[str, Any]],
     now: datetime,
 ) -> list[str]:
+    rule_error = action_rule_error(action)
+    if rule_error:
+        return [rule_error]
     errors: list[str] = []
     for parameter in action.get("parameters") or []:
         if not isinstance(parameter, Mapping):
             continue
         name = str(parameter.get("name"))
-        if parameter.get("required") and parameters.get(name) in (None, ""):
+        value = parameters.get(name)
+        missing = value is None or (isinstance(value, str) and not value.strip())
+        if parameter.get("required") and missing:
             errors.append(f"参数「{parameter.get('display_name') or name}」必填")
     scope = {
         "": {**dict(target.values if target else {}), **dict(parameters)},
@@ -312,8 +364,8 @@ def validate_action(
     for rule in action.get("rules") or []:
         if not isinstance(rule, Mapping) or not rule.get("enabled", True):
             continue
-        config = rule.get("config") or {}
-        if config.get("type") != "validation":
+        config = rule.get("config")
+        if not isinstance(config, Mapping) or config.get("type") != "validation":
             continue
         condition = str(config.get("condition") or "")
         if condition and not evaluate_bool(condition, scope, now):
@@ -386,7 +438,9 @@ def plan_effects(
         key=lambda rule: rule.get("order", 0),
     )
     for rule in rules:
-        config = rule.get("config") or {}
+        config = rule.get("config")
+        if not isinstance(config, Mapping):
+            continue
         kind = config.get("type")
         if kind == "update_property":
             prop = str(config.get("target_property"))

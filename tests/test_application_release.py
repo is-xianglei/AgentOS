@@ -38,6 +38,7 @@ def test_release_only_cleans_development_sessions_when_publishing(
     monkeypatch.setattr(service, "_require_developer", AsyncMock(return_value=application))
     monkeypatch.setattr(service, "_require_version", AsyncMock(return_value=version))
     monkeypatch.setattr(service.repo, "get_runtime", AsyncMock(return_value=runtime))
+    monkeypatch.setattr(service.repo, "get_workspace", AsyncMock(return_value=None))
     monkeypatch.setattr(service.repo, "number_in_use", AsyncMock(return_value=False))
     monkeypatch.setattr(service.repo, "event_by_request", AsyncMock(return_value=None))
     monkeypatch.setattr(service, "_verify_release", release_steps.verify)

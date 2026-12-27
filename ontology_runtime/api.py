@@ -10,26 +10,35 @@ from pydantic import BaseModel, Field
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
 from core.config import settings
-from core.responses import ApiResponse, ok
+from core.responses import ApiResponse, PageResponse, ok
 from ontology.actions import cached, invalidate
 from ontology.errors import ontology_error
 from ontology_runtime import actions as runtime_actions
 from ontology_runtime import governance as governance_scripts
 from ontology_runtime import network as network_scripts
 from ontology_runtime import service as runtime_scripts
+from ontology_runtime.cdc import CdcService
 from ontology_runtime.graph import actions as graph_actions
+from ontology_runtime.schemas import CdcReplayResponse, CdcStatusResponse, SentinelReleaseRequest
 
 router = APIRouter()
 network_router = APIRouter()
 
 Json = dict[str, Any]
 Direction = Literal["both", "outgoing", "incoming"]
+ActionLogStatus = Literal[
+    "pending", "executing", "validated", "success", "failed", "approved", "rejected"
+]
 
 
 class AdoptLegacyRequest(BaseModel):
     expected_release_id: UUID
     expected_object_instances: int = Field(ge=0)
     expected_link_instances: int = Field(ge=0)
+
+
+class ApplyMappingRequest(BaseModel):
+    expected_release_id: UUID | None = Field(default=None, description="操作页面所查看的当前发布 ID")
 
 
 class DecideRequest(BaseModel):
@@ -170,6 +179,12 @@ async def list_objects(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
     keyword: str | None = Query(default=None, max_length=200),
+    instance_id: str | None = Query(
+        default=None, min_length=1, max_length=64, description="精确匹配实例 ID"
+    ),
+    external_id: str | None = Query(
+        default=None, min_length=1, max_length=255, description="精确匹配外部系统 ID"
+    ),
     filters: str | None = Query(default=None, max_length=8000),
     source: str | None = Query(default=None, max_length=16),
     *, db: DatabaseSession,
@@ -184,6 +199,8 @@ async def list_objects(
         (keyword or "").strip() or None,
         _filters(filters),
         source,
+        instance_id=instance_id,
+        external_id=external_id,
     )
     return ok(data, request)
 
@@ -229,6 +246,23 @@ async def instance_stats(
     data = await runtime_scripts.read_type_stats(
         db, workspace_id, ontology_id, object_type_id, link_type_id
     )
+    return ok(data, request)
+
+
+@router.get(
+    "/{ontology_id}/instances/{instance_id}",
+    summary="对象实例详情",
+    response_model=ApiResponse[Json],
+)
+async def instance_detail(
+    ontology_id: UUID,
+    instance_id: str,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    *,
+    db: DatabaseSession,
+):
+    data = await runtime_scripts.read_instance_detail(db, workspace_id, ontology_id, instance_id)
     return ok(data, request)
 
 
@@ -320,9 +354,15 @@ async def apply_mapping(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    payload: ApplyMappingRequest | None = None,
 ):
     data = await runtime_actions.apply_mapping(
-        db, workspace_id, ontology_id, mapping_id, current_user.id
+        db,
+        workspace_id,
+        ontology_id,
+        mapping_id,
+        current_user.id,
+        expected_release_id=payload.expected_release_id if payload else None,
     )
     return ok(data, request)
 
@@ -428,6 +468,41 @@ async def sentinel_notifications(
     )
 
 
+@router.get(
+    "/{ontology_id}/sentinels/cdc-status",
+    summary="当前发布的哨兵变化执行链状态",
+    response_model=ApiResponse[CdcStatusResponse],
+)
+async def sentinel_cdc_status(
+    db: DatabaseSession,
+    ontology_id: UUID,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    release_id: UUID | None = Query(default=None, description="当前页面的发布ID，已变更时返回409"),
+) -> dict[str, Any]:
+    data = await runtime_actions.cdc_status(db, workspace_id, ontology_id, release_id)
+    return ok(data, request)
+
+
+@router.post(
+    "/{ontology_id}/sentinels/cdc-dead-letters/{event_id}/replay",
+    summary="重新投递当前发布下的一条哨兵死信",
+    response_model=ApiResponse[CdcReplayResponse],
+)
+async def replay_sentinel_event(
+    db: DatabaseSession,
+    ontology_id: UUID,
+    event_id: UUID,
+    payload: SentinelReleaseRequest,
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+) -> dict[str, Any]:
+    data = await CdcService(db).replay(
+        workspace_id, ontology_id, event_id, payload.expected_release_id
+    )
+    return ok(data, request)
+
+
 @router.post(
     "/{ontology_id}/sentinels/run", summary="手动触发哨兵", response_model=ApiResponse[Json]
 )
@@ -436,8 +511,10 @@ async def run_sentinels(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
+    payload: SentinelReleaseRequest | None = None,
 ):
-    return ok(await runtime_actions.run_sentinels(db, workspace_id, ontology_id), request)
+    expected = payload.expected_release_id if payload else None
+    return ok(await runtime_actions.run_sentinels(db, workspace_id, ontology_id, expected), request)
 
 
 @router.patch(
@@ -505,17 +582,33 @@ async def recent_facts(
 
 
 @router.get(
-    "/{ontology_id}/action-logs", summary="动作执行日志", response_model=ApiResponse[list[Json]]
+    "/{ontology_id}/action-logs",
+    summary="动作执行日志",
+    description="传入发布、动作、状态或偏移时返回分页。仅传条数或省略查询参数时返回日志数组。",
+    response_model=ApiResponse[list[Json] | PageResponse[Json]],
 )
 async def action_logs(
     ontology_id: UUID,
     request: Request,
     workspace_id: CurrentWorkspaceId,
     limit: int = Query(default=200, ge=1, le=500),
+    offset: int | None = Query(default=None, ge=0, le=2**63 - 1),
+    release_id: UUID | None = Query(default=None),
+    action_id: UUID | None = Query(default=None),
+    status: ActionLogStatus | None = Query(default=None),
     *, db: DatabaseSession,
 ):
     return ok(
-        await governance_scripts.read_action_logs(db, workspace_id, ontology_id, limit),
+        await governance_scripts.read_action_logs(
+            db,
+            workspace_id,
+            ontology_id,
+            limit,
+            release_id=release_id,
+            action_id=str(action_id) if action_id is not None else None,
+            status=status,
+            offset=offset,
+        ),
         request,
     )
 

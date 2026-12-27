@@ -20,7 +20,14 @@ from harness.domain.context import Context, ToolSpec
 from harness.domain.messages import Message, UserMessage
 from harness.domain.prompts.memory import MEMORY_TRUST_RULES
 from harness.domain.prompts.teammate import IDENTITY_BLOCK_PREFIX
-from harness.domain.tool import ScopedGrant, ShellAccess, ToolProfile
+from harness.domain.tool import (
+    ScopedGrant,
+    ShellAccess,
+    ToolCaller,
+    ToolCallKey,
+    ToolContext,
+    ToolProfile,
+)
 
 
 class AgentType(str, Enum):
@@ -33,11 +40,28 @@ class AgentType(str, Enum):
     VERIFICATION = "verification"
 
 
+def require_verification_call(ctx: ToolContext, turn_id: UUID) -> ToolCallKey:
+    """验收副本与技能授权共用调用方检查，禁止其他子运行或轮次借用。"""
+    if (
+        ctx.profile != "subagent"
+        or ctx.principal_name != AgentType.VERIFICATION.value
+        or ctx.shell_access != ShellAccess.TMP_WRITABLE
+        or ctx.turn_id != turn_id
+        or ctx.call is None
+        or ctx.call.run_id != turn_id
+        or ToolCaller.subagent_run_of(ctx.call.caller_key) is None
+    ):
+        raise AgentException.message("仅本轮独立验收可使用此工具", status_code=403)
+    return ctx.call
+
+
 # 全局子代理禁用规则：任何子代理都不得再派生子代理或组建团队，
 # 防止递归 spawn 导致资源失控。这一条先于各 spec 自身的声明生效。
 GLOBAL_SUBAGENT_DENIED_TOOLS: tuple[str, ...] = (
     "Agent",
     "TeamCreate",
+    "TeamDelegate",
+    "TeamWait",
     "TeamSpawn",
     "AskUserQuestion",
     "EnterPlanMode",
@@ -199,11 +223,7 @@ def with_memory_rules(base_prompt: str, memory_prefix: str | None) -> str:
 
 @dataclass(frozen=True)
 class SubAgent:
-    """一次性子代理角色：规格 + 父回合继承的记忆正文。
-
-    memory_prefix 为 None 表示不注入记忆（规格声明不继承，或父回合没有召回结果）；
-    父回合的记忆目录不进子代理。
-    """
+    """子代理只继承父回合选中的正文，规格禁用继承或父回合无命中时不注入。"""
 
     spec: SubAgentSpec
     memory_prefix: str | None = None
@@ -230,8 +250,8 @@ def render_routing_catalog(specs: Iterable[SubAgentSpec]) -> str:
     lines: list[str] = []
     for spec in specs:
         if spec.allowed_tools is None:
-            tools = "除全局禁用外全部工具"
+            tools = "限本轮允许且子代理有权使用的工具"
         else:
-            tools = "、".join(spec.resolve_tools_names())
-        lines.append(f"- {spec.agent_type.value}: {spec.when_to_use} 可用工具: {tools}。")
+            tools = "仅可在本轮获准范围内使用 " + "、".join(spec.resolve_tools_names())
+        lines.append(f"- {spec.agent_type.value}  {spec.when_to_use} {tools}。")
     return "\n".join(lines)

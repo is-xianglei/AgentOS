@@ -30,7 +30,7 @@ PydanticTool: 内置工具，如跑命令、读写文件、建任务、发消息
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -49,7 +49,8 @@ if TYPE_CHECKING:
     from core.event_bus import RunBus
     from core.wake import WakeHint
     from harness.app.ports import SubAgentLauncher
-    from harness.app.sandbox_port import SessionSandbox
+    from harness.app.sandbox_port import DiskSandbox, SessionSandbox
+    from harness.domain.collaboration import Collaboration, TeamPlan
 
 ToolProfile = Literal[
     "lead",
@@ -135,6 +136,7 @@ ALL_PROFILES: frozenset[ToolProfile] = frozenset(
 # workflow_node 能调用的工具，都改用这个集合声明 callable_profiles。
 ALL_PROFILES_AND_DELEGATE: frozenset[ToolProfile] = ALL_PROFILES | {"delegate"}
 LEAD_ONLY: frozenset[ToolProfile] = frozenset({"lead", "orchestrator"})
+CONTEXT_LEADS: frozenset[ToolProfile] = frozenset({"lead", "user_agent"})
 LEAD_AND_TEAM: frozenset[ToolProfile] = frozenset({"lead", "orchestrator", "teammate"})
 
 
@@ -268,9 +270,9 @@ class ToolContext:
     # 能力档位由运行时显式注入,不从模型输入或显示名称推断。
     profile: ToolProfile | None = None
     allowed_tool_names: frozenset[str] | None = None
-    # 调用方本轮实际生效的工具名单(含 Plan Mode 等模式裁剪),由主运行时逐次注入;
-    # Agent 工具委派自建 Agent 时据此裁剪被委派方的工具,其余工具不读。
+    # 主线按同一次读取的规划状态注入模式和生效名单，工具不得通过可见名称推测规划状态。
     round_tool_names: frozenset[str] | None = None
+    plan_mode: bool = False
     allowed_skill_names: frozenset[str] | None = None
     # shell 访问级别与可写临时目录:由 SubAgent 规格下发,Bash 工具据此自校验。
     # 主代理路径不设置,等价于 FULL。
@@ -286,6 +288,25 @@ class ToolContext:
     call: ToolCallKey | None = None
     # 会话沙箱门面，由运行时经工具网关按调用注入；Bash、文件工具与 SkillRun 经它执行，缺失时报错而不回落到本机。
     sandbox: SessionSandbox | None = None
+    # 仅正式分工工具得到当前负责人的执行入口。模型不能自行传入目标会话、轮次或成员 ID。
+    team_delegate: Callable[[TeamPlan], Awaitable[str]] | None = None
+    # 仅等待工具得到收件入口，等待范围绑定在当前负责人的轮次。
+    team_wait: Callable[[], Awaitable[str]] | None = None
+    # 分工前可能尚未创建临时邮箱，名单查询只使用负责人本轮快照。
+    team_snapshot: Callable[[], Collaboration] | None = None
+    # 应用开发工具只替换本次调用的工程磁盘，不继承会话命令管理和技能脚本能力。
+    disk: DiskSandbox | None = None
+
+    @property
+    def is_context_lead(self) -> bool:
+        """仅允许本轮主线使用上下文专用工具，子运行不得继承。"""
+        return (
+            self.profile in CONTEXT_LEADS
+            and self.call is not None
+            and self.call.run_id == self.turn_id
+            and self.call.caller_key == "lead"
+        )
+
     def require_db(self) -> AsyncSession:
         if self.db is None:
             raise AgentException.message("当前执行没有数据库会话，不能调用该工具")
@@ -300,6 +321,11 @@ class ToolContext:
         if self.sandbox is None:
             raise AgentException.message("当前执行没有会话沙箱入口，不能调用该工具")
         return self.sandbox
+
+    def require_disk(self) -> DiskSandbox:
+        if self.disk is not None:
+            return self.disk
+        return self.require_sandbox()
 
 
 class ReconcileVerdict(StrEnum):

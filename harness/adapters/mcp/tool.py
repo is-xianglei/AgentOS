@@ -123,7 +123,9 @@ class McpTool(Tool):
                     attempts += 1
                     self._log("MCP 建连失败，自动重试 1 次", ctx, exc)
                     continue
-                return self._failure(f"MCP server {self.ref.server_key} 连接失败：{exc.user_message}")
+                return self._failure(
+                    f"MCP server {self.ref.server_key} 建连失败，请求未发送，{exc.user_message}"
+                )
             except Exception as exc:  # noqa: BLE001  一切失败都交给模型，不让单个 server 拖垮回合
                 return self._map_error(exc, ctx)
             return to_tool_output(result, max_chars=self._max_output_chars)
@@ -146,7 +148,7 @@ class McpTool(Tool):
             return self._failure(self._timeout_text())
         if isinstance(cause, McpConnectionLost | httpx2.TransportError):
             self._log("MCP 调用中连接断开，结果未知", ctx, cause)
-            return self._failure(f"MCP server {key} 连接失败")
+            return self._failure(f"MCP server {key} 调用中断连，结果未知，写入前请核实原操作状态")
         if isinstance(cause, AgentException):
             # 身份与 server 不符等业务拒绝，消息本身就是可展示的中文。
             self._log("MCP 工具调用被拒绝", ctx, cause)
@@ -159,7 +161,7 @@ class McpTool(Tool):
                 return self._failure(self._timeout_text())
             if cause.code == CONNECTION_CLOSED:
                 self._log("MCP 调用中连接断开，结果未知", ctx, cause)
-                return self._failure(f"MCP server {key} 连接失败")
+                return self._failure(f"MCP server {key} 调用中断连，结果未知，写入前请核实原操作状态")
             self._log("MCP 工具调用返回协议错误", ctx, cause, error_code=cause.code)
             return self._failure(f"MCP 协议错误 {cause.code}：{cause.message}")
         if isinstance(cause, RuntimeError) and "structured content" in str(cause):

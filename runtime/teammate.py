@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.errors import AgentException
+from core.errors import AgentException, DatabaseTimeoutError
 from core.event_bus import RunBus, StreamBus
 from core.events import MAIN, ErrorInfo, StreamEvent, teammate_actor
 from harness.app.loop import (
@@ -34,6 +35,7 @@ from harness.domain.sandbox import SANDBOX_TMP_ROOT
 from harness.domain.tool import ToolCaller, ToolContext, ToolOutput, WakeSink
 from runtime.artifact_context import load_model_artifacts
 from runtime.calls import RunCalls, resolve_dangling
+from runtime.execution import commit_tool_batch
 from runtime.operations.activation import (
     abandon_activation,
     append_activation_step,
@@ -69,6 +71,7 @@ _CYCLE_ENDS = {
     CycleOutcome.IDLE: ActivationEnd.IDLE,
     CycleOutcome.SHUTDOWN: ActivationEnd.SHUTDOWN,
     CycleOutcome.HANDOVER: ActivationEnd.HANDOVER,
+    CycleOutcome.FAILED: ActivationEnd.FAILED,
 }
 
 
@@ -79,6 +82,7 @@ class ActivationRef:
     session_id: UUID
     member_id: UUID
     activation_id: UUID
+    turn_id: UUID | None = None
 
     def caller(self, member_name: str) -> ToolCaller:
         """账本里的发起方：本次激活里的这个成员。"""
@@ -126,7 +130,7 @@ class TeammateLoopPolicy(LoopPolicy[str]):
 
     每轮开始是轮次边界（认领收件与任务入史，阶段推进到 model）；assistant 消息落库时阶段推进到 tools 或
     finalizing；工具调用的记录与结果行同一次写。同意关停后不再调模型，直接结束本周期。
-    队友历史全落库，截断后下个周期接着推进，所以轮次耗尽同样不抛异常。
+    分工需要真实交付，轮次耗尽时不能用提示文字替代交付。
     """
 
     def __init__(self, runner: TeammateRunner, work: _Activation) -> None:
@@ -141,6 +145,10 @@ class TeammateLoopPolicy(LoopPolicy[str]):
             work.ref.activation_id,
             work.teammate.identity_block(),
         )
+        # 收件标记和历史必须一起提交，等待模型期间不能持有成员行锁。
+        await commit_tool_batch(self._runner.db)
+        for event in start.task_events:
+            await self._runner._bus.emit(event)
         work.messages.extend({"role": role, "content": content} for role, content in start.rows)
 
     async def load_context(self, loop_round: LoopRound) -> ModelRequest:
@@ -176,12 +184,15 @@ class TeammateLoopPolicy(LoopPolicy[str]):
             work.run.model_settings.model_id or None,
             stream_offset=self._runner._bus.folded_offset,
         )
+        await commit_tool_batch(self._runner.db)
         work.messages.append({"role": "assistant", "content": content})
 
     async def execute_tools(self, loop_round: LoopRound, reply: StepResult) -> LoopExit[str] | None:
         work = self._work
         await self._runner.execute(work, reply.tool_calls)
-        # 关停回应已在它自己的事务里提交，这里读到的是已提交的成员状态。
+        # 临时团队可能和常驻成员同名，不能把常驻成员的关停当作本轮交付。
+        if work.ref.turn_id is not None:
+            return None
         status = await read_member_status(
             self._runner.db, work.ref.session_id, work.member.name
         )
@@ -193,19 +204,11 @@ class TeammateLoopPolicy(LoopPolicy[str]):
         return LoopExit(reply.text)
 
     async def flush(self) -> None:
-        """循环策略接口要求的收尾钩子；当前激活的数据库写入在执行结束时统一提交。"""
+        """本批工具的结果、成员历史和发给其他队友的邮件同事务提交。"""
+        await commit_tool_batch(self._runner.db)
 
     async def on_exhausted(self) -> str:
-        session_id = self._work.ref.session_id
-        logger.warning(
-            "teammate 轮次耗尽,本周期结束,会话 ID=%s 成员=%s",
-            session_id,
-            self._work.member.name,
-            extra={"session_id": session_id},
-        )
-        return (
-            f"[注意] 已达 {TEAMMATE_MAX_ROUNDS} 轮工具调用上限,本周期到此结束,收到新消息后会继续。"
-        )
+        raise AgentException.message(f"队友已达到 {TEAMMATE_MAX_ROUNDS} 轮上限，未完成交付")
 
 
 class TeammateRunner:
@@ -253,7 +256,10 @@ class TeammateRunner:
                     return _CYCLE_ENDS[outcome]
         except _Abandoned:
             return ActivationEnd.NEEDS_ATTENTION
-        except Exception as exc:
+        except (SQLAlchemyError, DatabaseTimeoutError):
+            # 执行包装层会在原会话回滚后另开事务收尾。
+            raise
+        except Exception:
             # 先落日志：客户端断连时事件送不出去，服务端日志是唯一现场。
             logger.exception(
                 "队友激活失败",
@@ -263,31 +269,20 @@ class TeammateRunner:
                     "member_name": work.member.name,
                 },
             )
-            await self._fail(ref, exc)
-            await self._bus.emit(
-                StreamEvent.error_event(
-                    MAIN,
-                    ref.session_id,
-                    ErrorInfo(code="TEAMMATE_RUN_FAILED", message=str(exc), fatal=True),
-                )
-            )
+            await self.fail(ref)
             return ActivationEnd.FAILED
         # 最后一个周期的收尾不会是 CONTINUE（有未读时交给后继激活）。
         raise AgentException.message("队友激活的周期收尾没有结束激活")
 
-    async def fail_before_start(self, ref: ActivationRef, exc: Exception) -> None:
-        """准备阶段（运行边界、模型、记忆）解析不出：按激活失败收尾，否则成员一直 working。"""
-        await self._fail(ref, exc)
-
-    async def _fail(self, ref: ActivationRef, exc: Exception) -> None:
-        try:
-            wakes = await fail_activation(self.db, ref.member_id, ref.activation_id, str(exc))
+    async def fail(self, ref: ActivationRef) -> None:
+        """配置或模型失败时只传递可公开的错误，底层异常留在服务端日志。"""
+        message = "团队成员执行失败，请检查任务状态后重试"
+        wakes = await fail_activation(self.db, ref.member_id, ref.activation_id, message)
+        if wakes:
             self._wake(wakes)
-        except Exception:
-            logger.exception(
-                "记录队友激活失败状态失败",
-                extra={"session_id": ref.session_id, "activation_id": str(ref.activation_id)},
-            )
+        await commit_tool_batch(self.db)
+        error = ErrorInfo(code="TEAMMATE_RUN_FAILED", message=message, fatal=True)
+        await self._bus.emit(StreamEvent.error_event(MAIN, ref.session_id, error))
 
     def _prepare(
         self,
@@ -305,6 +300,7 @@ class TeammateRunner:
             name=member.name,
             role=member.role,
             memory_prefix=plan.memory_prefix,
+            coordinated=ref.turn_id is not None,
         )
         # 激活流只有这个队友一个产出者,事件都在主线上;身份由团队流的 team_activation 给出。
         actor = teammate_actor(member.name)
@@ -318,6 +314,7 @@ class TeammateRunner:
             policies=plan.policies,
             sandboxes=self._sandboxes,
             wake=self._wake,
+            independent_member=ref.turn_id is not None,
         )
         gateway = ToolGateway.from_registry(
             calls,
@@ -386,12 +383,11 @@ class TeammateRunner:
             report = _final_text(work.messages)
         if report is None and resume == "tools":
             await self._resume_tools(work)
-            # 中断前最后执行的可能是同意关停的回应：已关停就不再调模型，直接收尾。
-            status = await read_member_status(
-                self.db, ref.session_id, work.member.name
-            )
-            if status == "shutdown":
-                report = "已同意关停，结束工作。"
+            if ref.turn_id is None:
+                status = await read_member_status(self.db, ref.session_id, work.member.name)
+                if status == "shutdown":
+                    report = "已同意关停，结束工作。"
+            await commit_tool_batch(self.db)
         # 已从历史恢复答复或在工具阶段关停时，本周期没有新的模型用量。
         stop_reason = None
         usage = None
@@ -408,7 +404,9 @@ class TeammateRunner:
             report,
             last_cycle,
         )
-        self._wake(end.wake)
+        if end.wake:
+            self._wake(end.wake)
+        await commit_tool_batch(self.db)
         await self._bus.emit(StreamEvent.turn_end(MAIN, ref.session_id, stop_reason, usage))
         logger.info(
             "队友工作周期结束",
@@ -499,7 +497,9 @@ class TeammateRunner:
             tool_call.id,
             tool_call.tool_name,
         )
-        self._wake(wakes)
+        if wakes:
+            self._wake(wakes)
+        await commit_tool_batch(self.db)
         await self._bus.emit(
             StreamEvent.error_event(
                 MAIN,

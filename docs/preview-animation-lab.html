@@ -1,0 +1,4187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light">
+<title>预览动画调试台 · AgentOS</title>
+<style>
+  :root {
+    --ink: #1b1d31; --muted: #697189; --line: #e3e5ed; --violet: #6253e7;
+    --light: #f1efff; --teal: #078676; --amber: #b25f0d;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: #f6f7fb; -webkit-font-smoothing: antialiased;
+  }
+  * { box-sizing: border-box }
+  body, h1, h2, p { margin: 0 }
+  button, input, select { font: inherit; color: inherit; min-width: 0 }
+  button, select { cursor: pointer }
+  button { border: 0; background: none; padding: 0; display: inline-flex; align-items: center; justify-content: center; gap: 7px; white-space: nowrap; font-weight: 500 }
+  button:disabled { cursor: default; opacity: .4 }
+  button:hover:not(:disabled) { color: var(--violet) }
+  :focus-visible { outline: 3px solid #9287ff85; outline-offset: 3px }
+  svg { flex: none; width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round }
+  .row, .spread { display: flex; align-items: center; gap: 10px }
+  .spread { justify-content: space-between }
+  .wrap { width: min(1380px, 94%); margin-inline: auto }
+  .topbar { background: white; border-bottom: 1px solid var(--line) }
+  .topbar .wrap { min-height: 72px }
+  .logo { border-radius: 11px; background: var(--violet); color: #fff; display: grid; place-items: center; width: 37px; height: 37px }
+  .logo svg { width: 26px; height: 26px }
+  h1 { font-size: 19px; letter-spacing: .3px; font-weight: 660 }
+  .version { font: 12px var(--mono); color: var(--muted); border-left: 1px solid #dcdfea; padding-left: 13px; margin-left: 4px }
+  .local { font-size: 12px; color: #606981; gap: 7px; margin-right: 8px }
+  .dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #21af90 }
+  .outline, select, .number { border: 1px solid #dcdfe8; background-color: white; box-shadow: 0 1px 2px #22284505; border-radius: 8px }
+  .outline, select { padding: 0 13px; height: 36px; font-size: 13px; font-weight: 500 }
+  .outline:hover:not(:disabled), select:hover { border-color: #b8b2ed }
+  .primary { background: var(--violet); color: white; border-radius: 9px; font-size: 14px; font-weight: 550; height: 42px; padding: 0 20px; box-shadow: 0 2px 4px #4535c324 }
+  .primary:hover:not(:disabled) { color: white; background: #5244d4 }
+  .primary:active { transform: translateY(1px) }
+  select { appearance: none; padding: 0 29px 0 11px; background: white url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' stroke='%23697189' stroke-linecap='round' fill='none' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 9px center }
+  main.wrap { display: grid; grid-template-columns: clamp(300px, 25vw, 350px) minmax(0, 1fr); gap: 20px; padding-block: clamp(16px, 3vh, 32px) }
+  .panel { background: white; border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 2px 5px #19234f04; min-width: 0 }
+  .controls { padding: 20px 22px; display: flex; flex-direction: column; gap: 16px }
+  h2 { display: flex; align-items: center; font-size: 16px; font-weight: 630; gap: 8px }
+  h2 svg { width: 19px; height: 19px; color: var(--violet) }
+  .subtle { font-size: 13px; color: var(--muted) }
+  .subtle svg { width: 15px; height: 15px }
+  #preset { width: 100%; background-color: #fafbfe; height: 37px }
+  .fields { display: grid; flex: 1; gap: clamp(10px, 1.5vh, 18px) 16px; align-content: space-between; grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .field { min-width: 0 }
+  @media (min-width: 901px) {
+    .field:nth-child(n+3) { grid-column: 1 / -1 }
+    .field:nth-child(-n+2) .spread { display: grid; gap: 4px; grid-template-columns: minmax(0,1fr) }
+    .field:nth-child(-n+2) .number { height: 32px }
+    .field:nth-child(-n+2) input[type=number] { flex: 1; text-align: left }
+  }
+  .field label { display: block; font-size: 14px; font-weight: 560 }
+  .field code { display: block; color: var(--muted); font: 12px/1.6 var(--mono); letter-spacing: -.15px }
+  .number { padding: 0 9px; color: var(--muted); font: 12px var(--mono); display: flex; gap: 6px; align-items: center; height: 35px }
+  .number:focus-within { outline: 2px solid #a399fc85; border-color: #9c92fa }
+  input[type=number] { width: 59px; appearance: textfield; color: var(--ink); border: none; background: transparent; text-align: right; border-radius: 0; outline: 0; padding: 0; font: 500 14px var(--mono) }
+  input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer-spin-button { appearance: none; margin: 0 }
+  input:invalid { color: #b33f29 }
+  input[type=range] { margin: 7px 0 0; width: 100%; height: 18px; cursor: pointer; display: block; appearance: none; background: linear-gradient(to right,var(--violet) var(--pct), #e9ebf2 var(--pct)) left center / 100% 4px no-repeat; border-radius: 8px; accent-color: var(--violet) }
+  input[type=range]::-webkit-slider-thumb { appearance: none; width: 15px; height: 15px; background: white; border: 2px solid var(--violet); border-radius: 50%; box-shadow: 0 1px 4px #34328a30 }
+  input[type=range]::-moz-range-thumb { width: 11px; height: 11px; background: white; border: 2px solid var(--violet); border-radius: 50% }
+  .simulation { border-top: 1px solid var(--line); padding-top: 15px; display: grid; gap: 12px }
+  .simulation p { font-size: 12px; color: var(--muted); margin-top: 2px }
+  .simulation label { font-size: 13px; font-weight: 530 }
+  .simulation .number { height: 33px }
+  [hidden] { display: none !important }
+  #play { flex: 1 }
+  #stop { width: 43px; height: 42px; padding: 0 }
+  #stop svg { width: 16px; height: 16px }
+  .preview { display: flex; flex-direction: column; overflow: hidden }
+  .toolbar { padding: 15px 20px; flex-wrap: wrap; gap: 12px }
+  .toolbar select { height: 34px }
+  .segment { display: inline-flex; background: #f0f1f6; border-radius: 9px; padding: 3px; gap: 2px }
+  .segment button { height: 29px; font-size: 13px; color: #616982; border-radius: 6px; padding: 0 13px }
+  .segment button[aria-pressed=true] { background: white; color: #5746d4; box-shadow: 0 1px 4px #22294018; font-weight: 600 }
+  #viewport { position: relative; flex: 1; display: flex; min-height: clamp(405px, 51vh, 590px); background: #f4f5fa; border-block: 1px solid var(--line) }
+  iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block }
+  .readout { padding: 17px 22px 19px; display: grid; gap: 12px }
+  .readout .spread { flex-wrap: wrap; gap: 6px }
+  .status { font-size: 14px; font-weight: 600; gap: 8px }
+  .status .dot { background: #99a1b5 }
+  .status[data-tone=active] .dot { background: var(--violet); box-shadow: 0 0 0 4px var(--light) }
+  .status[data-tone=ok] .dot { background: #14a488 }
+  .status[data-tone=warn] .dot { background: #e98a24 }
+  .status[data-tone=warn], .note[data-tone=warn] { color: var(--amber) }
+  .legend { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted) }
+  .legend > span { display: inline-flex; align-items: center; gap: 5px }
+  .key { width: 9px; height: 9px; border-radius: 3px; background: var(--violet) }
+  .key.hi { background: #1bad9a }
+  .key.off { background: #dfe2eb }
+  #track { display: flex; gap: 5px; align-items: flex-start; user-select: none }
+  .part { flex: 1; text-align: center; min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .part i { display: block; width: 100%; height: 7px; background: #e6e9f0; border-radius: 3px; overflow: hidden; margin-bottom: 7px }
+  .part b { display: block; height: 100%; background: var(--tone); transform: scaleX(0); transform-origin: left }
+  .part.reveal { --tone: var(--violet) }
+  .part.highlight { --tone: #1bad9a }
+  .part:is(.reveal,.highlight) i { background: color-mix(in srgb,var(--tone) 20%,white) }
+  .part.live { color: var(--ink); font-weight: 650 }
+  .part.done b { transform: scaleX(1) }
+  #track.grid { gap: 2px }
+  #track.grid i { height: 18px; margin-bottom: 0 }
+  .note { font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere }
+  #time { font: 12.5px var(--mono); color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto }
+  .footnote { grid-column: 1 / -1; display: flex; align-items: flex-start; gap: 7px; color: var(--muted); font-size: 12px; line-height: 1.7 }
+  .footnote svg { margin-top: 2px; width: 15px; height: 15px }
+  dialog { width: min(420px, 92vw); padding: 24px; border: 1px solid var(--line); border-radius: 16px; color: var(--ink); box-shadow: 0 15px 55px #14112d28 }
+  dialog::backdrop { background: #15162b55 }
+  textarea { border: 1px solid var(--line); background: #f6f7fb; font: 13px/1.9 var(--mono); color: var(--ink); border-radius: 8px; width: 100%; resize: none; padding: 12px; margin: 16px 0 }
+  #toast { position: fixed; z-index: 5; bottom: 20px; left: 50%; transform: translateX(-50%); background: #292740; color: white; padding: 10px 20px; font-size: 13px; border-radius: 10px; width: max-content; max-width: 90vw }
+  @media (max-height: 805px) and (min-width: 901px) {
+    .topbar .wrap { min-height: 62px }
+    .controls { gap: 11px; padding: 15px 20px }
+    .fields { row-gap: 8px }
+    input[type=range] { margin-top: 3px }
+    .simulation { gap: 7px; padding-top: 10px }
+    .readout { padding: 14px 20px; gap: 9px }
+    .toolbar { padding: 12px 17px }
+    main.wrap { gap: 15px; padding-block: 16px }
+  }
+  @media (max-width: 1100px) {
+    .wrap { width: 96% }
+    main.wrap { gap: 14px }
+    .toolbar, .controls { padding-inline: 15px }
+    .toolbar h2 { display: none }
+    .toolbar { justify-content: space-between }
+    .toolbar .row { width: 100%; justify-content: space-between }
+  }
+  @media (max-width: 900px) {
+    .wrap { width: 94% }
+    main.wrap { grid-template-columns: minmax(0,1fr); padding-block: 14px }
+    .topbar .wrap { min-height: 60px }
+    .fields { grid-template-columns: 1fr 1fr; column-gap: 24px }
+    .controls { gap: 12px; padding-block: 16px }
+    .simulation { grid-template-columns: repeat(auto-fit, minmax(245px,1fr)); padding-top: 10px }
+    .local, .version { display: none }
+    #viewport { min-height: 430px }
+    #play { height: 39px }
+    .preview { scroll-margin-top: 8px }
+  }
+  @media (max-width: 610px) {
+    h1 { font-size: 16px }
+    .logo { height: 31px; width: 31px; border-radius: 8px }
+    .logo svg { width: 22px; height: 22px }
+    .topbar .row { gap: 7px }
+    .topbar .wrap { padding-block: 10px; flex-wrap: wrap }
+    .actions .outline { padding: 0 9px; height: 34px }
+    #mode button { font-size: 12px; padding-inline: 7px; height: 26px }
+    .fields { gap: 11px 15px }
+    .field .spread { display: grid; grid-template-columns: minmax(0,1fr); gap: 4px }
+    .field code { font-size: 11px }
+    .field .number { justify-content: space-between; height: 32px }
+    .field .number input { flex: 1; text-align: left }
+    .field input[type=range] { margin-top: 4px }
+    .toolbar .row { gap: 7px; flex-wrap: wrap }
+    .segment button { padding-inline: 8px; font-size: 12px }
+    .toolbar { padding: 10px }
+    .toolbar select { font-size: 12px; padding-left: 7px; padding-right: 22px; background-position: right 6px center }
+    .readout { padding: 14px 12px; gap: 10px }
+    .legend { gap: 8px; font-size: 11px }
+    .part { font-size: 10px }
+    .status { font-size: 13px }
+    #track.grid { gap: 1px }
+    #viewport { min-height: 460px }
+    #time { font-size: 11px }
+  }
+  @media (max-width: 665px) {
+    .topbar .wrap { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; padding-block: 9px }
+    .topbar .actions { display: contents }
+    #mode { grid-column: 1 / -1 }
+    #mode button { flex: 1 }
+  }
+  @media (max-width: 415px) {
+    .actions .outline { font-size: 12px; gap: 4px; padding: 0 6px }
+    .actions .outline svg { display: none }
+    .logo { width: 25px; height: 25px }
+    h1 { font-size: 15px }
+  }
+
+  /* 原生播放器与原有增量预览共用画布，参数互相独立。 */
+  .native-controls { gap: 14px; justify-content: space-between }
+  .native-controls label { font-size: 13px; font-weight: 550 }
+  .native-controls .number { height: 32px }
+  .native-controls .number input { width: 49px }
+  .native-controls .field code { line-height: 1.4 }
+  .native-controls .field input[type=range] { margin-block: 5px 0 }
+  .crew-row { display: flex; flex-flow: row nowrap; align-items: center; justify-content: space-between; gap: 6px }
+  #agentSwatches { display: flex; align-items: center; padding-left: 4px; min-width: 0 }
+  #agentSwatches span { display: grid; place-items: center; width: 26px; height: 26px; color: white; border: 2px solid white; border-radius: 50%; font: 600 10px var(--mono); margin-left: -5px; text-shadow: 0 1px 1px #0002 }
+  #agentSwatches svg { width: 13px; height: 13px; stroke-width: 1; fill: #fff }
+  .linkbtn { color: #5b50d5; font-size: 13px }
+  .linkbtn:hover { text-decoration: underline }
+  .native-controls .pairFields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px }
+  .pairFields label { display: grid; gap: 7px }
+  .pairFields select, .pairFields .number { width: 100%; height: 35px }
+  .pairFields .number input { flex: 1; text-align: left }
+  .native-controls .field:has(input:disabled) { opacity: .55 }
+  .native-controls input:disabled { cursor: default }
+  .native-controls .field .spread { display: flex; justify-content: space-between; gap: 6px }
+  .native-controls .field .number { flex: 0 0 auto }
+  .switches { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px }
+  .switches label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; font-weight: 500 }
+  .toggle { position: relative; appearance: none; width: 31px; height: 18px; border-radius: 12px; flex: none; background: #d5d8e4; cursor: pointer; margin: 0 }
+  .toggle:checked { background: var(--violet) }
+  .toggle:disabled { opacity: .43; cursor: default }
+  .toggle:before { content: ""; position: absolute; inset: 3px auto auto 3px; width: 12px; height: 12px; border-radius: 50%; background: white; box-shadow: 0 1px 3px #18244426 }
+  .toggle:checked:before { left: 16px }
+  .advanced { padding-block: 12px; border-block: 1px solid var(--line); font-size: 13px; color: #434860 }
+  .advanced small { color: var(--muted); font-size: 12px }
+  .advanced svg { width: 14px }
+  #runNative { flex: 1 }
+  #destroyNative { height: 42px; width: 43px; padding: 0 }
+  #nativeTools select, #nativeTools button, .transport select { height: 34px }
+  #nativeTools h2 span { font: 11px var(--mono); color: #6f68ba; background: #f2f1ff; border-radius: 6px; padding: 3px 6px }
+  #nativeTools .row { flex-wrap: wrap }
+  .follow { display: inline-flex; gap: 7px; align-items: center; font-size: 13px; cursor: pointer; white-space: nowrap }
+  @media (max-width: 560px) {
+    #nativeTools .follow { width: 100%; padding: 2px 0 4px }
+  }
+  #nativeReadout { gap: 9px; padding-block: 14px }
+  #nativeProgress { margin: 0; height: 18px }
+  #nativeProgress:disabled { opacity: .65; cursor: auto }
+  #nativeProgress:disabled::-webkit-slider-thumb { display: none }
+  #nativeTime { font: 12px var(--mono); color: var(--muted); flex: none }
+  .transport { align-items: center; display: flex; gap: 8px }
+  .transport button { height: 32px; padding: 0 10px; font-size: 12px }
+  .transport svg { width: 15px; height: 15px }
+  .transport select { font: 12px var(--mono); height: 32px; padding-right: 25px }
+  #nativeStats { text-align: right; font-variant-numeric: tabular-nums }
+  #nativeStatus { font-variant-numeric: tabular-nums }
+  #viewport > #enterView { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) }
+  .dialog { width: min(94vw, 500px); max-height: 87vh }
+  .dialog::backdrop { backdrop-filter: blur(3px) }
+  .dialog .subtle { line-height: 1.6; margin-block: 10px 17px }
+  .dialog .footer { display: flex; justify-content: space-between; gap: 10px; margin-top: 20px; align-items: center }
+  .dialog .footer .primary { height: 36px; font-size: 13px }
+  .dialog .closebtn { width: 28px; height: 28px; border-radius: 7px; color: #6d7486; background: #f3f4f9; font-size: 19px }
+  .dialog .editor { display: grid; gap: 11px; max-height: 46vh; overflow: auto; overscroll-behavior: contain; padding: 4px 4px 6px }
+  .dialog .editor label, .dialog .editor > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px }
+  .dialog .editor code { font: 12px var(--mono); color: var(--muted) }
+  .dialog .editor input[type=text], .dialog .editor input[type=number] { border-radius: 8px; border: 1px solid var(--line); background: #fafbfe; padding: 8px 10px; min-width: 0; text-align: left }
+  .dialog .editor input[type=text] { flex: 1 }
+  .dialog .editor input[type=number] { width: 140px; appearance: textfield }
+  .dialog .editor input[type=color] { border: 0; padding: 0; width: 36px; height: 34px; cursor: pointer; background: transparent }
+  .dialog .editor select { width: 140px }
+  .dialog .footer .note { max-width: 68% }
+  .dialog .download { width: 100%; text-align: left; display: grid; gap: 3px; padding: 13px 14px; white-space: normal; justify-content: start; border-radius: 10px; border: 1px solid var(--line); margin-top: 10px }
+  .dialog .download:hover { border-color: #b9b4fc; background: #f8f7ff }
+  .dialog .download strong { font-size: 14px; font-weight: 570 }
+  .dialog .download span { font-size: 12px; color: var(--muted); line-height: 1.6; font-weight: 400 }
+  @media (max-height: 805px) and (min-width: 901px) {
+    .native-controls { gap: 9px }
+    .native-controls .field input[type=range] { margin-top: 2px }
+    .native-controls .advanced { padding-block: 9px }
+    .native-controls .field label, .native-controls .field code { line-height: 1.35 }
+    #nativeReadout { gap: 6px }
+  }
+  @media (max-width: 1050px) {
+    .version, .local { display: none }
+    #nativeReadout { padding: 12px 15px }
+    #nativeStats { font-size: 11px }
+  }
+  @media (max-width: 900px) {
+    .native-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 22px }
+    .native-controls > .spread:first-child, .native-controls > .row:last-child, .native-controls > .advanced { grid-column: 1 / -1 }
+    .native-controls .switches { justify-content: space-around }
+    #nativeTools .row, #nativeControls .row { justify-content: space-between }
+    .native-controls .field .number input { text-align: right }
+  }
+  @media (max-width: 850px) {
+    .topbar .wrap { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; padding-block: 9px }
+    .topbar .actions { display: contents }
+    #mode { grid-column: 1 / -1 }
+    #mode button { flex: 1 0 auto }
+    #nativeStats { width: 100%; text-align: left }
+    #nativeReadout { gap: 6px }
+  }
+  @media (max-width: 600px) {
+    .native-controls { gap: 10px 14px }
+    .native-controls .field .spread { display: grid }
+    .native-controls .field .number input { text-align: left }
+    .native-controls .crew-row { flex-direction: column; justify-content: center; gap: 7px }
+    .native-controls .pairFields { grid-column: 1 / -1 }
+    .native-controls .switches { grid-column: 1 / -1; justify-content: space-between }
+    .native-controls .field .number input { width: 40px }
+    #nativeTools .row { justify-content: space-between; width: 100% }
+    #nativeTools .outline { padding: 0 8px }
+    .transport { width: 100%; gap: 6px }
+    .transport button { padding-inline: 7px; flex: 1 }
+    #nativeReadout { padding: 11px }
+    #nativeStatus { font-size: 12px }
+    #nativeStats { display: block }
+    #nativeTime { font-size: 10px }
+    #nativeProgress { height: 20px }
+    #mode button { padding-inline: 5px }
+  }
+  @media (max-width: 385px) {
+    .transport button svg { display: none }
+    #nativeTools button svg { display: none }
+    #nativeTools select { max-width: 152px }
+    .dialog { padding: 15px }
+    .dialog .editor select, .dialog .editor input[type=number] { width: 112px }
+  }
+
+  dialog:modal { overscroll-behavior: contain }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain }
+  dialog h1 { font-size: 16px }
+  .native-controls .field .spread .number input { flex: none; text-align: right }
+  @media (max-width: 600px) {
+    .native-controls .field .spread .number input { flex: 1; text-align: left }
+  }
+  #nativeProgress:focus-visible, .native-controls input[type=range]:focus-visible {
+    outline: 3px solid #9387ff; outline-offset: 2px
+  }
+
+  #agentEditor input[type=text]:focus-visible, #advancedDialog input[type=number]:focus-visible {
+    outline: 2px solid var(--violet); outline-offset: 1px
+  }
+  @media (max-width: 385px) {
+    #mode button { padding-inline: 3px; font-size: 11px }
+    .dialog .editor label, .dialog .editor > div { gap: 7px }
+    .dialog .footer .linkbtn { white-space: normal; text-align: left }
+    .dialog .footer .primary { padding-inline: 14px }
+  }
+
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap spread">
+    <div class="row">
+      <span class="logo"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M5 3v4M3 5h4M16 3l-1 3M4 16l3-1M9 9l4 15 3.5-6.5 6.5-3.3Z" fill="white" stroke-width="1.7"/><path d="M17 18l6 6" stroke-width="2.6"/></svg></span>
+      <h1>预览动画调试台</h1><span class="version">CursorCrew 0.1.2</span>
+    </div>
+    <div class="row actions">
+      <span class="local row"><i class="dot"></i>本地运行</span>
+      <button class="outline" id="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg>复制参数</button>
+      <button class="outline" id="download" title="下载含当前参数和并发逻辑的 preview-animation.ts，用于新版本 SDK"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>导出播放器</button>
+      <div class="segment" id="mode" role="group" aria-label="运行模式">
+        <button data-value="native" aria-pressed="true">CursorCrew 完整版</button>
+        <button data-value="sdk" aria-pressed="false">SDK 区块</button>
+        <button data-value="console" aria-pressed="false">模拟 Console</button>
+      </div>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <form id="nativeControls" class="panel controls native-controls" autocomplete="off">
+    <div class="spread">
+      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h3m4 0h9"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>原生动画</h2>
+      <button class="subtle" type="button" id="resetCrew"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg>重置</button>
+    </div>
+    <div class="field">
+      <div class="spread">
+        <label for="agents">光标数量<code>agents</code></label>
+        <div class="number"><input id="agents" type="number" min="1" max="24" value="6" required>个</div>
+      </div>
+      <input type="range" id="agentsRange" min="1" max="24" value="6" aria-label="光标数量">
+    </div>
+    <div class="crew-row">
+      <div id="agentSwatches"></div>
+      <button class="linkbtn" type="button" id="editAgents">名称与颜色</button>
+    </div>
+    <div class="field">
+      <div class="spread">
+        <label for="duration">整页时长 · 0 为自然<code>duration</code></label>
+        <div class="number"><input type="number" id="duration" min="0" step="0.1" max="3600" value="0" required>秒</div>
+      </div>
+      <input type="range" aria-label="整页时长" id="durationRange" min="0" step=".1" max="30" value="0">
+    </div>
+    <div class="field">
+      <div class="spread">
+        <label for="speed">自然播放速度<code>speed</code></label>
+        <div class="number"><input id="speed" type="number" min=".1" max="50" step=".1" value="1.5" required>×</div>
+      </div>
+      <input type="range" id="speedRange" min=".1" max="4" step=".1" aria-label="自然播放速度" value="1.5">
+    </div>
+    <div class="pairFields">
+      <label>打字方式
+        <select id="typing"><option value="auto">自动</option><option value="char">逐字</option><option value="word">逐词</option></select>
+      </label>
+      <label for="maxTasks" title="优先合并面积小的嵌套任务，独立的顶层元素仍会绘制">任务上限
+        <span class="number"><input id="maxTasks" type="number" min="1" max="10000" value="250" required>个</span>
+      </label>
+    </div>
+    <div class="switches">
+      <label><input id="labels" class="toggle" type="checkbox" checked>光标名称</label>
+      <label><input id="actions" class="toggle" type="checkbox" checked>动作说明</label>
+    </div>
+    <button id="moreOptions" type="button" class="advanced spread">
+      <span>高级设置</span><small class="row">触发、图层与清理<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></small>
+    </button>
+    <div class="row">
+      <button class="primary" id="runNative" type="submit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4.5a1 1 0 0 1 1.5-.87l13 7.5a1 1 0 0 1 0 1.74l-13 7.5a1 1 0 0 1-1.5-.87Z" fill="currentColor"/></svg><span>播放动画</span></button>
+      <button class="outline" id="destroyNative" type="button" disabled aria-label="停止并还原" title="停止并还原 (Esc)"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg></button>
+    </div>
+  </form>
+  <form hidden class="panel controls" id="form" autocomplete="off">
+    <div class="spread">
+      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h3m4 0h9"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>动画参数</h2>
+      <button class="subtle" id="reset" type="button"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg>重置</button>
+    </div>
+    <select id="preset" aria-label="参数预设">
+      <option value="multi">4 个光标 · 错峰启动</option>
+      <option value="sync">4 个光标 · 同时启动</option>
+      <option value="console">4 个光标 · 限制为 4 个区块</option>
+      <option value="current">单光标 · SDK 1.1.0</option>
+      <option value="baseline">修改前配置 · SDK 1.1.0</option>
+      <option value="old">旧版配置 · SDK 1.0.1</option>
+      <option value="few">只播放前两个区块</option>
+      <option value="wait">测试准备超时</option>
+      <option value="cut">测试播放中断</option>
+      <option value="custom" disabled>自定义参数</option>
+    </select>
+    <div class="fields" id="fields"></div>
+    <div class="simulation">
+      <div class="spread">
+        <div><label for="delay">模拟确认延迟</label><p>准备完成后，等多久再播放</p></div>
+        <div class="number"><input id="delay" type="number" min="0" max="120000" value="120" required>ms</div>
+      </div>
+      <div class="spread" id="latencyRow" hidden>
+        <div><label for="latency">模拟清单延迟</label><p>Console 等待上限为 150 ms</p></div>
+        <div class="number"><input id="latency" type="number" min="0" max="120000" value="0" required>ms</div>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="play" type="submit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4.5a1 1 0 0 1 1.5-.87l13 7.5a1 1 0 0 1 0 1.74l-13 7.5a1 1 0 0 1-1.5-.87Z" fill="currentColor"/></svg><span>播放动画</span></button>
+      <button class="outline" id="stop" type="button" disabled aria-label="停止播放" title="停止播放 (Esc)"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg></button>
+    </div>
+  </form>
+  <section class="preview panel" id="preview">
+    <div class="toolbar spread" id="nativeTools">
+      <h2>效果预览<span>整页扫描</span></h2>
+      <div class="row">
+        <label class="follow" title="光标接近预览底部时向下滚动，手动滚动会关闭跟随">
+          <input class="toggle" id="followScroll" type="checkbox" checked>跟随光标滚动
+        </label>
+        <select id="nativeDemo" aria-label="演示场景">
+          <option value="long">项目工作台 · 长页</option>
+          <option value="projects">项目工作台</option>
+          <option value="writing">长文与表单</option>
+          <option value="sales">销售看板</option>
+          <option value="grid">密集网格 · 64 项</option>
+        </select>
+        <button type="button" class="outline" id="editRegions"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 10h18M13 10v11"/></svg>区域规则</button>
+      </div>
+    </div>
+    <div class="toolbar spread" hidden id="legacyTools">
+      <h2><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></svg>效果预览</h2>
+      <div class="row">
+        <select id="scene" aria-label="模拟场景">
+          <option value="6">销售看板 · 6 区块</option>
+          <option value="4">局部更新 · 4 区块</option>
+          <option value="64">密集网格 · 64 区块</option>
+        </select>
+        <div class="segment" role="group" aria-label="动画类型" id="effect">
+          <button data-value="mixed" aria-pressed="true">混合</button>
+          <button data-value="reveal" aria-pressed="false">仅揭示</button>
+          <button data-value="highlight" aria-pressed="false">仅高亮</button>
+        </div>
+      </div>
+    </div>
+    <div id="viewport"><iframe title="应用动画预览" id="screen"></iframe><button id="enterView" class="primary" hidden>滚动到演示区域</button></div>
+    <div class="readout" id="nativeReadout">
+      <div class="spread">
+        <div id="nativeStatus" class="status row" role="status"><i class="dot"></i><span>等待播放</span></div>
+        <output id="nativeTime" aria-live="off">0.00 s</output>
+      </div>
+      <input type="range" id="nativeProgress" aria-label="动画进度" min="0" max="1000" step="1" value="0" disabled>
+      <div class="spread">
+        <div class="transport">
+          <button id="pauseNative" class="outline" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg><span>暂停</span></button>
+          <button id="replayNative" class="outline" title="从头重新组装"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></svg>重播</button>
+          <button id="finishNative" class="outline" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 5 10 7-10 7ZM19 5v14"/></svg>完成</button>
+          <select id="rate" aria-label="临时播放倍率" title="仅调整当前时间线的速度，导出使用左侧参数">
+            <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="0.75">0.75×</option>
+            <option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="4">4×</option>
+          </select>
+        </div>
+        <span class="note" id="nativeStats"></span>
+      </div>
+    </div>
+    <div class="readout" hidden id="legacyReadout">
+      <div class="spread">
+        <div class="status row" id="status" role="status"><i class="dot"></i><span>等待播放</span></div>
+        <div class="legend"><span><i class="key"></i>新增揭示</span><span><i class="key hi"></i>修改高亮</span><span><i class="key off"></i>直接显示</span></div>
+      </div>
+      <div id="track" aria-label="区块播放顺序"></div>
+      <div class="spread"><p class="note" id="note"></p><output id="time" aria-live="off"></output></div>
+    </div>
+  </section>
+  <p class="footnote"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/></svg><span id="hint"></span></p>
+</main>
+<div id="toast" role="status" hidden></div>
+<dialog id="agentDialog" class="dialog" aria-labelledby="agentTitle">
+  <form id="agentForm">
+    <div class="spread"><h1 id="agentTitle">光标名称与颜色</h1><button class="closebtn" type="button" aria-label="关闭">×</button></div>
+    <p class="subtle">颜色同步用于光标、绘制边框和输入光标。名称会出现在光标旁边。</p>
+    <div class="editor" id="agentEditor"></div>
+    <div class="footer"><button class="linkbtn" id="defaultAgents" type="button">恢复默认名称与颜色</button><button class="primary">应用</button></div>
+  </form>
+</dialog>
+<dialog id="regionDialog" class="dialog" aria-labelledby="regionTitle">
+  <form id="regionForm">
+    <div class="spread"><h1 id="regionTitle">区域规则</h1><button class="closebtn" type="button" aria-label="关闭">×</button></div>
+    <p class="subtle">递归绘制会深入区块内部，整块揭示只绘制外框，跳过的区域直接显示。规则仅作用于当前演示场景。</p>
+    <div class="editor" id="regionEditor"></div>
+    <div class="footer"><button class="linkbtn" type="button" id="allDetail">全部递归绘制</button><button class="primary">应用</button></div>
+  </form>
+</dialog>
+<dialog id="advancedDialog" class="dialog" aria-labelledby="advancedTitle">
+  <form id="advancedForm">
+    <div class="spread"><h1 id="advancedTitle">高级设置</h1><button class="closebtn" type="button" aria-label="关闭">×</button></div>
+    <p class="subtle">关闭自动开始后，先准备动画，再点击时间线上的播放键。</p>
+    <div class="editor">
+      <label>自动开始 <input class="toggle" id="autoplay" autofocus type="checkbox" checked></label>
+      <label>触发方式 <select id="trigger"><option value="immediate">立即开始</option><option value="viewport">进入视口</option></select></label>
+      <label>结束时还原页面 <input class="toggle" id="cleanup" type="checkbox" checked></label>
+      <label>浮层层级 <input id="zIndex" type="number" min="-2147483648" max="2147483647" value="2147483000" required></label>
+      <label>减少动态效果 <select id="reducedMotion"><option value="respect">遵循系统偏好</option><option value="ignore">忽略系统偏好</option></select></label>
+      <label>准备时隐藏内容 <input id="pending" type="checkbox" class="toggle" checked></label>
+    </div>
+    <div class="footer"><p class="note">关闭自动还原可保留文字拆分和浮层，点击停止即可还原。</p><button class="primary">应用</button></div>
+  </form>
+</dialog>
+<dialog id="exportDialog" class="dialog" aria-labelledby="exportTitle">
+  <div class="spread"><h1 id="exportTitle">导出 CursorCrew</h1><button class="closebtn" type="button" aria-label="关闭">×</button></div>
+  <button class="download" id="downloadDemo" autofocus><strong>离线演示 · HTML</strong><span>保存当前场景、区域规则、光标、播放参数和滚动跟随设置。浏览器可直接打开。</span></button>
+  <button class="download" id="downloadNative"><strong>原生播放器 · TypeScript</strong><span>导出 assemble 配置、滚动跟随和生命周期回调，适用于独立的静态内容。</span></button>
+  <button class="download" id="downloadReact"><strong>React 组件 · TSX</strong><span>使用官方 useAssemble Hook，传入当前参数。建议用于独立挂载的静态内容。</span></button>
+  <button class="download" id="downloadSdk"><strong>AgentOS 预览播放器 · TypeScript</strong><span>使用 SDK 1.2.0 的增量绘制和当前跟随设置。最多 64 个区域，限时 60 秒。宿主触发后立即播放，遵循系统动态效果偏好，手动滚动会中止并还原。</span></button>
+</dialog>
+<dialog id="manual" aria-labelledby="manualTitle">
+  <h1 id="manualTitle">复制参数</h1>
+  <textarea id="source" rows="6" readonly spellcheck="false" aria-label="参数代码" autofocus></textarea>
+  <div class="spread"><span class="subtle">请手动复制已选中的代码</span><button class="outline" id="close">关闭</button></div>
+</dialog>
+
+<!-- 独立的 iframe 让 SDK 只测量预览内容，操作外部控件不会误触页内的中止监听。 -->
+<template id="writingScene">
+  <style>
+    * { box-sizing: border-box }
+    :root { font: 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; color: #272942; background: #f4f5fa }
+    body { margin: 0; height: 100vh; padding: clamp(10px,3vw,36px); overflow: hidden }
+    main { height: 100%; display: grid; align-content: center; gap: clamp(10px,2.8vh,22px); max-width: 740px; margin: auto }
+    header, footer, .byline { display: flex; align-items: center; gap: 12px }
+    header { justify-content: space-between }
+    h1, h2, p { margin: 0 }
+    h1 { font-size: clamp(18px,2.5vw,22px) }
+    header small { font-size: 12px; color: #6a7188 }
+    article, footer { padding: clamp(16px,3.4vw,30px); background: white; border: 1px solid #e3e6f0; border-radius: 14px }
+    .byline { font-size: 13px; color: #565f7e; gap: 9px }
+    .byline img { width: 28px; height: 28px; border-radius: 50% }
+    .byline time { margin-left: auto; font: 11px ui-monospace,monospace; color: #79819b }
+    h2 { margin: 14px 0 7px; color: #353159; font: 650 clamp(18px,3.5vw,28px)/1.4 system-ui,sans-serif }
+    p { color: #515a75; line-height: 1.65; font-size: clamp(14px,1.85vw,17px) }
+    footer { padding-block: 16px; gap: 9px }
+    input, select, button { font: inherit; border-radius: 8px; height: 38px; padding: 0 12px; opacity: 1; border: 1px solid #dadee9; background: white; color: #636b83; -webkit-text-fill-color: currentColor }
+    input { flex: 1; min-width: 0; background: #f8f8fc }
+    button { border-color: #6151da; background: #6151da; color: white; white-space: nowrap }
+    @media(max-width: 520px) {
+      footer { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 12px }
+      input { grid-column: 1 / -1; width: 100% }
+      input, select, button { height: 31px; font-size: 12px; padding: 0 8px }
+      article { padding: 13px }
+      p { font-size: 13px; line-height: 1.52 }
+      h2 { margin-top: 8px; font-size: 16px }
+      .byline { font-size: 11px }
+      .byline img { width: 24px; height: 24px }
+    }
+    @media(max-height: 460px) {
+      main { gap: 10px }
+      body { padding-block: 10px }
+      article { padding-block: 13px }
+      h2 { margin-top: 7px }
+    }
+  </style>
+  <main>
+    <header data-name="栏目与期号"><h1>设计周刊</h1><small>第 26 期</small></header>
+    <article data-name="头像、标题与正文">
+      <div class="byline">
+        <img alt="山间日出" width="28" height="28" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' fill='%23ded9ff'/%3E%3Ccircle cx='19' cy='9' r='5' fill='%23ffb36b'/%3E%3Cpath d='M0 20L9 10L30 27V30H0Z' fill='%238674e5'/%3E%3Cpath d='M0 28L21 15L30 20V30H0Z' fill='%235c53cd'/%3E%3C/svg%3E">
+        <b>林溪 · 设计手记</b><time datetime="2026-12-26">DEC 26</time>
+      </div>
+      <h2>让光标跟着文字走 ✍️</h2>
+      <p>When several cursors work together, one can draw the frame while another sets the title. Watch the caret move across this paragraph, pause at a word, and follow the next line as it appears.</p>
+    </article>
+    <footer data-name="订阅表单">
+      <input type="email" value="reader@example.com" aria-label="订阅邮箱" disabled>
+      <select disabled aria-label="订阅频率"><option>每周六</option></select>
+      <button disabled>订阅周刊</button>
+    </footer>
+  </main>
+</template>
+<template id="nativeScene">
+  <style>
+    * { box-sizing: border-box }
+    :root { color-scheme: light; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #252740; background: #f5f6fb; -webkit-font-smoothing: antialiased }
+    body { margin: 0; height: 100vh; padding: clamp(12px,2.8vw,29px); overflow: hidden }
+    main { height: 100%; display: grid; grid-template-columns: minmax(0,1.65fr) minmax(0,1fr); grid-template-rows: auto minmax(126px,.78fr) minmax(166px,1fr); gap: clamp(10px,1.8vw,18px) }
+    main * { min-width: 0; min-height: 0 }
+    h1, h2, p, ul, figure { margin: 0 }
+    h1 { font-size: clamp(18px,2.55vw,25px); font-weight: 670; letter-spacing: -.4px }
+    h2 { font-size: clamp(14px,1.8vw,17px); font-weight: 630 }
+    header, .pair, li { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+    header, .banner { grid-column: 1 / -1 }
+    button { border: 0; border-radius: 8px; padding: 8px 14px; background: #6354e8; color: white; -webkit-text-fill-color: white; font: inherit; font-weight: 500; box-shadow: 0 2px 4px #4235b326; opacity: 1 }
+    article, .banner { border: 1px solid #e5e6f1; border-radius: 15px; padding: clamp(12px,2.2vw,24px); background: white }
+    .banner { display: grid; grid-template-columns: minmax(0,1fr) 40%; align-items: center; background: linear-gradient(112deg,#f0efff,#e3e1ff); border-color: #e0ddff; position: relative; overflow: hidden }
+    .intro { position: relative; z-index: 1; display: grid; justify-items: start; gap: clamp(3px,1.25vh,9px) }
+    .intro small { font: 650 11px/1.2 ui-monospace, monospace; color: #6050d8; letter-spacing: 1.3px }
+    .intro h2 { font-size: clamp(19px,2.8vw,29px); font-weight: 680; letter-spacing: -.45px; color: #292557 }
+    .intro p { color: #69668a; font-size: clamp(11px,1.4vw,14px) }
+    .progress { width: min(100%,390px); margin-top: clamp(1px,1vh,10px); gap: 12px }
+    progress { appearance: none; flex: 1; width: 0; height: 7px; border: 0; border-radius: 7px; background: #d6d4f7; color: #695ceb }
+    progress::-webkit-progress-bar { background: #d6d4f7; border-radius: 7px }
+    progress::-webkit-progress-value { background: #695ceb; border-radius: 7px }
+    progress::-moz-progress-bar { background: #695ceb; border-radius: 7px }
+    .progress b { color: #5241c3; font-weight: 650 }
+    .illustration { position: absolute; height: 99%; width: 44%; right: 2%; top: .5% }
+    article { display: flex; flex-direction: column; gap: clamp(7px,2.2vh,16px); box-shadow: 0 2px 4px #332c5e03 }
+    article small, time { font-size: 12px; color: #8287a2; font-variant-numeric: tabular-nums; white-space: nowrap }
+    ul { flex: 1; padding: 0; display: grid; grid-template-rows: repeat(3,minmax(0,1fr)) }
+    li { gap: 11px }
+    li + li { border-top: 1px solid #eff0f6 }
+    li svg { width: 18px; height: 18px; flex: none }
+    li > span { flex: 1; font-size: clamp(12px,1.55vw,15px); color: #363954; white-space: nowrap }
+    li:first-child > span { text-decoration: line-through; color: #8589a0 }
+    .summary { display: flex; align-items: baseline; gap: 9px }
+    .summary strong { font-size: clamp(20px,2.85vw,30px); line-height: 1; font-variant-numeric: tabular-nums }
+    .summary > span { color: #098474; background: #e2f8f3; border-radius: 6px; padding: 2px 7px; font-size: 11px }
+    html:has(.long) { overscroll-behavior-y: contain; overflow-anchor: none }
+    body:has(.long) { height: auto; overflow: visible }
+    main.long { height: auto; grid-template-rows: auto max(155px,34vh) max(192px,44vh); grid-auto-rows: auto }
+    .milestones, .next { grid-column: 1 / -1; border: 1px solid #e5e6f1; background: white; padding: clamp(13px,2.2vw,24px); border-radius: 15px }
+    .milestones small, .stages p, .next p { color: #747b94; font-size: 12px }
+    .stages { display: grid; gap: 12px; grid-template-columns: repeat(3,minmax(0,1fr)); margin-top: 18px }
+    .stages > div { padding: 17px; border-radius: 11px; background: #f3f5fa }
+    .stages > div:first-child { color: #107969; background: #e6f8f4 }
+    .stages > div:nth-child(2) { color: #5640c9; background: #eeecff }
+    .stages h3 { font-size: 15px; margin: 12px 0 4px }
+    .stages b { font: 600 18px ui-monospace, monospace }
+    .workload, .updates { gap: 18px; justify-content: space-between }
+    .workload .pair { gap: 15px }
+    .workload strong { color: #666f8a; font-weight: 500 }
+    .updates > div:not(.pair) { display: flex; gap: 12px; align-items: baseline }
+    .next { display: flex; gap: 12px; justify-content: space-between; align-items: center; background: #eceaff }
+    .next small { color: #6758d4; font-weight: 600 }
+    .next h2 { margin: 6px 0 }
+    .next button { flex: none }
+    figure { flex: 1; display: grid; gap: 6px; grid-template-rows: minmax(0,1fr) auto }
+    figure svg { width: 100%; height: 100% }
+    figcaption { display: grid; grid-template-columns: repeat(7,1fr); font-size: 10px; color: #8187a1; text-align: center }
+    @media (max-height: 455px) {
+      body { padding-block: 12px }
+      main { row-gap: 10px }
+      article, .banner { padding-block: 12px }
+      .intro { gap: 3px }
+      .intro h2 { font-size: 20px }
+      article { gap: 7px }
+    }
+    @media (max-width: 560px) {
+      body { padding: 10px }
+      main { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(108px,.85fr) minmax(136px,1.15fr) minmax(72px,.66fr); gap: 9px }
+      button { font-size: 12px; padding: 6px 10px }
+      .banner, article { border-radius: 11px; padding: 10px 12px }
+      .banner { grid-template-columns: minmax(0,1fr) 31% }
+      .intro { gap: 3px }
+      .intro h2 { font-size: 17px }
+      .intro small { font-size: 9px }
+      .intro p { font-size: 10px }
+      .progress { margin-top: 3px; font-size: 11px; gap: 7px }
+      .illustration { width: 34%; right: 0 }
+      article { gap: 4px }
+      article small, time { font-size: 10px }
+      li svg { width: 15px; height: 15px }
+      .activity { display: grid; grid-template-columns: 37% minmax(0,1fr); gap: 4px 10px; align-content: center }
+      .activity small { display: none }
+      figure { grid-column: 2; grid-row: 1 / 3; gap: 2px }
+      .summary { gap: 4px }
+      .summary > span { font-size: 9px; padding: 1px 4px }
+      main.long { grid-template-rows: auto 124px 155px 102px; grid-auto-rows: auto }
+      .stages { grid-template-columns: 1fr; gap: 7px; margin-top: 12px }
+      .stages > div { display: flex; align-items: center; gap: 8px; padding: 14px 8px }
+      .stages h3 { font-size: 12px; margin: 0 }
+      .stages b { font-size: 13px }
+      .stages p, .milestones small, .next p { font-size: 10px; margin-left: auto }
+      .next { flex-wrap: wrap }
+      .workload, .updates { gap: 13px; font-size: 12px }
+    }
+  </style>
+  <main>
+    <header>
+      <h1>项目工作台</h1>
+      <button type="button" disabled>＋ 新建任务</button>
+    </header>
+    <section class="banner">
+      <div class="intro">
+        <small>ORBIT · SPRINT 06</small>
+        <h2>星图移动端设计</h2>
+        <p>本轮已完成 12 项，还剩 4 项任务</p>
+        <div class="pair progress">
+          <progress value="12" max="16" aria-label="迭代进度"></progress>
+          <b>75%</b>
+        </div>
+      </div>
+      <svg class="illustration" viewBox="0 0 305 164" fill="none" aria-label="漂浮的设计稿和完成标记" role="img">
+        <ellipse cx="152" cy="136" rx="92" ry="10" fill="#cecafa" opacity=".7"/>
+        <ellipse cx="151" cy="85" rx="137" ry="46" stroke="#aca3f6" stroke-dasharray="4 5" transform="rotate(-15 151 85)"/>
+        <circle cx="39" cy="87" r="6" fill="#9283fa"/><circle cx="267" cy="88" r="4" fill="#34b6aa"/>
+        <path d="M62 22v16m-8-8h16M245 115v11m-5.5-5.5h11" stroke="#7664e9" stroke-width="3" stroke-linecap="round"/>
+        <g transform="rotate(12 163 72)">
+          <rect x="113" y="25" width="116" height="96" rx="13" fill="#9b8ef8"/>
+          <rect x="113" y="20" width="116" height="96" rx="13" fill="#b6abff"/>
+        </g>
+        <g transform="rotate(-9 136 76)">
+          <rect x="71" y="29" width="132" height="105" rx="13" fill="#6654da"/>
+          <rect x="71" y="23" width="132" height="105" rx="13" fill="white" stroke="#a99ff6" stroke-width="1.4"/>
+          <path d="M71 45h132" stroke="#d7d3fa"/>
+          <circle cx="84" cy="34" r="3" fill="#7763e9"/><circle cx="94" cy="34" r="3" fill="#b4a9ff"/><circle cx="104" cy="34" r="3" fill="#dcd8ff"/>
+          <rect x="83" y="55" width="108" height="41" rx="6" fill="#eeeaff"/>
+          <path d="m85 94 28-28 22 21 21-15 33 22Z" fill="#8c7bfc"/>
+          <circle cx="157" cy="65" r="5" fill="#fdaf59"/>
+          <path d="M86 106h60m-60 10h38" stroke="#c4bdf9" stroke-width="5" stroke-linecap="round"/>
+        </g>
+        <circle cx="207" cy="106" r="24" fill="#12968e"/>
+        <circle cx="207" cy="102" r="24" fill="#25beac" stroke="#fff" stroke-width="3"/>
+        <path d="m196 102 7 7 15-16" stroke="white" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </section>
+    <article>
+      <div class="pair"><h2>今日任务</h2><small>3 项</small></div>
+      <ul>
+        <li>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="#18af98"/><path d="m6 10 3 3 5-6" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>整理用户访谈记录</span><time>09:30</time>
+        </li>
+        <li>
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="#d8d4ff" stroke-width="3"/><path d="M10 2a8 8 0 1 1-8 8" stroke="#7360ef" stroke-width="3" stroke-linecap="round"/></svg>
+          <span>绘制首页交互原型</span><time>14:00</time>
+        </li>
+        <li>
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="#c1c4d6" stroke-width="1.8"/></svg>
+          <span>准备 Design Review</span><time>16:30</time>
+        </li>
+      </ul>
+    </article>
+    <article class="activity">
+      <div class="pair"><h2>完成任务</h2><small>近 7 天</small></div>
+      <div class="summary"><strong>24</strong><span>↗ 20%</span></div>
+      <figure>
+        <svg viewBox="0 0 210 76" preserveAspectRatio="none" fill="#c5bcff" aria-label="每天完成任务数，依次为 2、3、2、4、6、4、3" role="img">
+          <rect x="6" y="52" width="18" height="24" rx="4"/><rect x="36" y="40" width="18" height="36" rx="4"/>
+          <rect x="66" y="52" width="18" height="24" rx="4"/><rect x="96" y="28" width="18" height="48" rx="4"/>
+          <rect x="126" y="4" width="18" height="72" rx="4" fill="#6d58ee"/><rect x="156" y="28" width="18" height="48" rx="4"/>
+          <rect x="186" y="40" width="18" height="36" rx="4" fill="#25beac"/>
+        </svg>
+        <figcaption><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></figcaption>
+      </figure>
+    </article>
+  </main>
+</template>
+
+<template id="projectDetails">
+  <section class="milestones" data-name="迭代里程碑">
+    <div class="pair"><h2>迭代里程碑</h2><small>12 月 14 日 – 12 月 30 日</small></div>
+    <div class="stages">
+      <div><b>01</b><h3>需求梳理</h3><p>已完成 · 12 月 14 日</p></div>
+      <div><b>02</b><h3>原型评审</h3><p>进行中 · 12 月 26 日</p></div>
+      <div><b>03</b><h3>交付验收</h3><p>待开始 · 12 月 30 日</p></div>
+    </div>
+  </section>
+  <article class="workload" data-name="成员任务分布">
+    <div class="pair"><h2>成员任务分布</h2><small>已完成 / 全部</small></div>
+    <div class="pair"><b>林溪</b><progress max="6" value="5"></progress><strong>5 / 6</strong></div>
+    <div class="pair"><b>苏南</b><progress max="5" value="4"></progress><strong>4 / 5</strong></div>
+    <div class="pair"><b>许舟</b><progress max="5" value="3"></progress><strong>3 / 5</strong></div>
+  </article>
+  <article class="updates" data-name="项目动态">
+    <div class="pair"><h2>项目动态</h2><small>今天</small></div>
+    <div><time>10:25</time><p>林溪上传了首页视觉稿</p></div>
+    <div><time>11:40</time><p>苏南更新了交互说明</p></div>
+    <div><time>13:15</time><p>许舟提交了评审清单</p></div>
+  </article>
+  <section class="next" data-name="下次评审">
+    <div><small>下一次评审</small><h2>星图移动端 · 设计走查</h2><p>12 月 28 日　10:00 – 11:00</p></div>
+    <button type="button" disabled>查看议程</button>
+  </section>
+</template>
+<template id="demo">
+  <style>
+    * { box-sizing: border-box }
+    :root { color-scheme: light; font: 13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; color: #22253e; background: #f4f5fa; -webkit-font-smoothing: antialiased }
+    body { padding: clamp(14px, 2.8vw, 32px); height: 100vh; margin: 0; overflow: hidden }
+    main { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); grid-template-rows: auto minmax(102px, .85fr) minmax(178px, 1.66fr); height: 100%; gap: clamp(10px, 1.7vw, 20px) }
+    header, .line, .kpi, .legend, .dates, .total, .platform { display: flex; align-items: center; justify-content: space-between; gap: 6px }
+    header { grid-column: 1 / -1; min-height: 34px }
+    h1,h2,p { margin: 0 }
+    h1 { font-size: clamp(18px, 2.6vw, 24px); line-height: 1.3; font-weight: 650 }
+    h2 { font-size: clamp(13px, 1.7vw, 16px); font-weight: 600 }
+    .dates { gap: 8px; font-size: 12px; padding: 6px 10px; background: #fff; border: 1px solid #e1e4ed; border-radius: 7px; color: #525872 }
+    .dates svg, .mini svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round }
+    article { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: white; border: 1px solid #e7e8f0; padding: clamp(12px, 2.1vw, 23px); border-radius: 13px; box-shadow: 0 2px 4px #252c5203 }
+    .kpi { grid-column: span 2; align-items: stretch; justify-content: center; gap: 6px; position: relative }
+    .mini { display: flex; align-items: center; font-size: 13px; gap: 8px; color: #676c82; font-weight: 500 }
+    .mini svg { background: var(--bg); color: var(--color); padding: 5px; width: 25px; height: 25px; border-radius: 7px }
+    .total { font-size: clamp(21px, 3vw, 32px); font-weight: 650; line-height: 1.25; letter-spacing: -.7px; font-variant-numeric: tabular-nums }
+    .total small { color: #81889c; font-size: 13px; margin-left: 4px }
+    .delta { color: #068b70; font-size: 12px; font-weight: 550; letter-spacing: .2px }
+    .delta > .comparison { font-weight: 400; letter-spacing: 0; color: #9297ab; margin-left: 4px }
+    .spark { position: absolute; bottom: 14%; right: 6%; width: 31%; height: 31%; color: var(--color) }
+    .chart { grid-column: span 4; gap: clamp(10px, 2.5vh, 20px) }
+    .legend { gap: 13px; font-size: 11px; color: #777e94 }
+    .legend > span, .platform > span { display: inline-flex; align-items: center; gap: 6px }
+    .legend > span:before, .platform > span:before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--point, #6858ea) }
+    .plot { flex: 1; display: grid; grid-template-columns: auto minmax(0,1fr); grid-template-rows: minmax(0,1fr) auto; gap: 8px 10px; min-height: 0; font-size: 10px; color: #8990a7; font-variant-numeric: tabular-nums }
+    .plot svg { width: 100%; height: 100%; overflow: visible; min-height: 0 }
+    .x, .y { display: flex; justify-content: space-between }
+    .x { grid-column: 2 }
+    .y { flex-direction: column; text-align: right; margin-block: -6px }
+    .mix { grid-column: span 2; justify-content: space-between; gap: 7px }
+    .ringBox { flex: 1; display: grid; place-items: center; min-height: 0; container-type: size }
+    .ring { position: relative; display: grid; place-items: center; height: min(94cqh,82cqw); aspect-ratio: 1; border-radius: 50%; background: conic-gradient(#6858ea 0 47.4%, white 47.4% 48%, #25b9ab 48% 79.4%, white 79.4% 80%, #ffb456 80% 99.4%,white 99.4%) }
+    .ring:before { content:""; width: 71%; height: 71%; border-radius: 50%; background: white }
+    .ring b { position: absolute; font-size: clamp(11px,15cqh,23px); font-weight: 620; letter-spacing: -.4px }
+    .sources { display: grid; gap: 4px; font-size: 12px; color: #70778b }
+    .platform strong { font-weight: 580; color: #323851 }
+    .grid { grid-template-columns: repeat(8,minmax(0,1fr)); grid-template-rows: repeat(8,minmax(0,1fr)); gap: min(1.1vw, 2vh) }
+    .tile { display: grid; place-items: center; min-width: 0; background: var(--shade); border-radius: 7px; color: #48436c; font: 550 clamp(11px, 2vw, 15px) ui-monospace,monospace }
+    @media (max-height: 465px) {
+      body { padding-block: 17px }
+      main { row-gap: 12px }
+      .kpi { gap: 3px }
+      article { padding-block: 13px }
+      .sources { font-size: 11px; gap: 2px }
+    }
+    @media (max-width: 721px) {
+      .spark { width: 23%; height: 25%; bottom: 13% }
+      .delta > .comparison { display: none }
+      .legend { gap: 6px; font-size: 10px }
+    }
+    @media (max-width: 570px) {
+      body { padding: 12px }
+      main { grid-template-rows: auto 88px minmax(140px,1fr) 105px; gap: 9px }
+      .chart, .mix { grid-column: 1 / -1 }
+      .mix { display: grid; grid-template-columns: 1fr 1.1fr 1.65fr; align-items: center; gap: 10px }
+      .ringBox { height: 100% }
+      .sources { font-size: 11px; gap: 4px }
+      .plot { gap: 7px; font-size: 9px }
+      article { padding: 9px; border-radius: 10px }
+      .mini { font-size: 11px; gap: 4px }
+      .mini svg { display: none }
+      .total { font-size: clamp(14px, 4.5vw, 22px) }
+      .spark { display: none }
+      .delta { font-size: 10px }
+      .kpi { gap: 4px }
+      .dates { font-size: 10px; padding: 5px 8px }
+      .grid { gap: 4px }
+    }
+  </style>
+  <main data-agentos-preview-view="sales">
+    <header data-id="title" data-name="页头">
+      <h1>销售概览</h1>
+      <div class="dates">
+        <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>
+        12 月 14 日 – 12 月 20 日
+      </div>
+    </header>
+    <article class="kpi" data-id="sales" data-name="销售额" style="--color:#6754ed;--bg:#efecff">
+      <div class="mini"><svg viewBox="0 0 24 24"><path d="m6 4 6 7 6-7m-6 7v10m-6-10h12M6 15h12"/></svg>销售额</div>
+      <p class="total">¥128,460</p>
+      <p class="delta">↗ 18.6% <span class="comparison">较上周</span></p>
+      <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="s1" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".26"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>
+        <path d="M2 31C16 30 16 14 28 20S43 26 51 14S67 30 78 20S88 5 98 4V40H2Z" fill="url(#s1)"/>
+        <path d="M2 31C16 30 16 14 28 20S43 26 51 14S67 30 78 20S88 5 98 4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>
+    </article>
+    <article class="kpi" data-id="orders" data-name="订单量" style="--color:#0eae9d;--bg:#e0f8f5">
+      <div class="mini"><svg viewBox="0 0 24 24"><path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21ZM9 8h6m-6 4h4"/></svg>订单量</div>
+      <p class="total">1,284</p>
+      <p class="delta">↗ 12.4% <span class="comparison">较上周</span></p>
+      <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="s2" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".25"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>
+        <path d="M2 30C10 30 14 12 25 20S39 34 50 18S63 12 71 16S81 16 98 3V40H2Z" fill="url(#s2)"/>
+        <path d="M2 30C10 30 14 12 25 20S39 34 50 18S63 12 71 16S81 16 98 3" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>
+    </article>
+    <article class="kpi" data-id="conversion" data-name="转化率" style="--color:#ed952e;--bg:#fff4e3">
+      <div class="mini"><svg viewBox="0 0 24 24"><path d="m5 19 14-14"/><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="17" r="2.5"/></svg>转化率</div>
+      <p class="total">6.82%</p>
+      <p class="delta">↗ 2.1% <span class="comparison">较上周</span></p>
+      <svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="s3" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".27"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>
+        <path d="M2 31C13 30 14 14 27 17S42 28 53 20S67 4 79 10S89 16 98 4V40H2Z" fill="url(#s3)"/>
+        <path d="M2 31C13 30 14 14 27 17S42 28 53 20S67 4 79 10S89 16 98 4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>
+    </article>
+    <article class="chart" data-id="trend" data-name="销售趋势">
+      <div class="line"><h2>销售趋势</h2><div class="legend"><span>本周</span><span style="--point:#c4c7da">上周</span></div></div>
+      <div class="plot">
+        <div class="y"><span>32k</span><span>24k</span><span>16k</span><span>8k</span><span>0</span></div>
+        <svg viewBox="0 0 510 160" preserveAspectRatio="none" aria-label="近七天销售额变化">
+          <defs>
+            <linearGradient id="area" x2="0" y2="1"><stop stop-color="#6c5bf6" stop-opacity=".23"/><stop offset="1" stop-color="#6c5bf6" stop-opacity=".015"/></linearGradient>
+            <path id="week" d="M0 104C38 104 49 72 85 72S134 92 170 92S215 44 255 44S300 75 340 75S389 19 425 19S470 46 510 46"/>
+          </defs>
+          <path d="M0 0h510M0 40h510M0 80h510M0 120h510M0 160h510" stroke="#e8eaf1" stroke-dasharray="4 4" fill="none" vector-effect="non-scaling-stroke"/>
+          <path d="M0 123C35 123 48 109 85 109S133 66 170 66S215 98 255 98S302 87 340 87S388 72 425 72S484 90 510 90" fill="none" stroke="#c3c8dc" stroke-width="1.7" stroke-dasharray="5 5" vector-effect="non-scaling-stroke"/>
+          <path d="M0 104C38 104 49 72 85 72S134 92 170 92S215 44 255 44S300 75 340 75S389 19 425 19S470 46 510 46V160H0Z" fill="url(#area)"/>
+          <use href="#week" fill="none" stroke="#6859ee" stroke-width="2.7" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+          <circle cx="425" cy="19" r="5" fill="white" stroke="#6859ee" stroke-width="3" vector-effect="non-scaling-stroke"/>
+        </svg>
+        <div class="x"><span>周一</span><span>周二</span><span>周三</span><span>周四</span><span>周五</span><span>周六</span><span>周日</span></div>
+      </div>
+    </article>
+    <article class="mix" data-id="source" data-name="销售渠道">
+      <h2>销售渠道</h2>
+      <div class="ringBox"><div class="ring"><b>100%</b></div></div>
+      <div class="sources">
+        <div class="platform"><span>线上商城</span><strong>48%</strong></div>
+        <div class="platform" style="--point:#25b9ab"><span>线下门店</span><strong>32%</strong></div>
+        <div class="platform" style="--point:#ffb456"><span>其他渠道</span><strong>20%</strong></div>
+      </div>
+    </article>
+  </main>
+</template>
+<!-- 离线依赖。MIT 许可及 CursorCrew 的浏览器发行版直接来自工程模板。 -->
+<script id="library">
+/*
+MIT License
+
+Copyright (c) 2026 Muhsinjon Bokijonov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+"use strict";var CursorCrew=(()=>{var ee=Object.defineProperty;var Pe=Object.getOwnPropertyDescriptor;var Oe=Object.getOwnPropertyNames;var Le=Object.prototype.hasOwnProperty;var Be=(e,t)=>{for(var n in t)ee(e,n,{get:t[n],enumerable:!0})},Fe=(e,t,n,r)=>{if(t&&typeof t=="object"||typeof t=="function")for(let o of Oe(t))!Le.call(e,o)&&o!==n&&ee(e,o,{get:()=>t[o],enumerable:!(r=Pe(t,o))||r.enumerable});return e};var De=e=>Fe(ee({},"__esModule",{value:!0}),e);var Je={};Be(Je,{DEFAULT_AGENTS:()=>K,Timeline:()=>V,assemble:()=>Ce});var j={none:e=>e,"power1.in":e=>e*e,"power1.out":e=>1-(1-e)*(1-e),"power1.inOut":e=>e<.5?2*e*e:1-Math.pow(-2*e+2,2)/2,"power2.in":e=>e*e*e,"power2.out":e=>1-Math.pow(1-e,3),"power2.inOut":e=>e<.5?4*e*e*e:1-Math.pow(-2*e+2,3)/2};function $e(e){if(typeof e=="function")return e;if(!e)return j["power1.out"];if(j[e])return j[e];let t=/^back\.out(?:\(([\d.]+)\))?$/.exec(e);if(t){let n=t[1]?+t[1]:1.70158,r=n+1;return j[e]=o=>1+r*Math.pow(o-1,3)+n*Math.pow(o-1,2)}return j["power1.out"]}var ne=new Set(["duration","ease","immediateRender","onUpdate","onComplete","onStart","overwrite"]),le=new Set(["x","y","scale"]),ae=new WeakMap;function ce(e){let t=ae.get(e);return t||ae.set(e,t={x:0,y:0,scale:1}),t}var de=e=>!!e&&e.nodeType===1;function He(e,t){if(!de(e))return e[t];if(le.has(t))return ce(e)[t];let n=getComputedStyle(e);if(t==="autoAlpha")return n.visibility==="hidden"?0:parseFloat(n.opacity);let r=String(e.style[t]||n[t]||"");return/^-?[\d.]+(px)?$/.test(r)?parseFloat(r):r}function z(e,t){let n=t;if(!de(e)){for(let c in n)ne.has(c)||(e[c]=n[c]);return}let r=e.style,o=null;for(let c in n){if(ne.has(c))continue;let d=n[c];if(c==="attr")for(let[g,E]of Object.entries(d))e.setAttribute(g,E);else le.has(c)?(o??(o=ce(e)))[c]=d:c==="autoAlpha"?(r.opacity=String(d),r.visibility=d<=0?"hidden":"inherit"):c==="width"||c==="height"?r[c]=typeof d=="number"?`${d}px`:d:r[c]=typeof d=="number"?String(d):d}o&&(r.transform=`translate3d(${o.x}px,${o.y}px,0)${o.scale!==1?` scale(${o.scale})`:""}`)}var te=/-?\d*\.?\d+(?:e[-+]?\d+)?/gi;function Ve(e,t){if(typeof t=="string"&&/^[-+]=/.test(t)&&(t=(Number(e)||0)+(t[0]==="-"?-1:1)*parseFloat(t.slice(2))),typeof t=="number"){let n=Number(e)||0,r=t;return o=>n+(r-n)*o}if(typeof t=="string"&&typeof e=="string"){let n=t.match(te)??[],r=e.match(te)??[];if(n.length&&r.length===n.length){let o=t.split(te);return c=>{let d=o[0];for(let g=0;g<n.length;g++)d+=+r[g]+(+n[g]-+r[g])*c+o[g+1];return d}}}return()=>t}var V=class{constructor(t={}){this.opts=t;this.kids=[];this.t=0;this.end=0;this.ts=1;this.paused=!0;this.dead=!1;this.started=!1;this.completed=!1;this.raf=0;this.last=0;this.tick=this.tick.bind(this),t.paused||this.play()}set(t,n,r){return this.add(t,null,{...n,duration:0},r)}to(t,n,r){return this.add(t,null,n,r)}fromTo(t,n,r,o){return r.immediateRender!==!1&&z(t,n),this.add(t,n,r,o)}play(){return this.dead||this.completed?this:(this.paused=!1,this.raf||(this.last=performance.now(),this.raf=requestAnimationFrame(this.tick)),this)}pause(){return this.paused=!0,this.raf&&cancelAnimationFrame(this.raf),this.raf=0,this}kill(){return this.pause(),this.dead=!0,this.kids=[],this}duration(){return this.end}time(){return this.t}isActive(){return!this.paused&&!this.dead&&!this.completed}timeScale(t){return t===void 0?this.ts:(this.ts=t>0&&Number.isFinite(t)?t:1,this)}progress(t){return t===void 0?this.end?this.t/this.end:1:(this.goto(t*this.end),this)}add(t,n,r,o){let c={target:t,from:n,to:r,start:o??this.end,dur:Math.max(0,r.duration??.5),ease:$e(r.ease),fns:null,done:!1},d=this.kids.length;for(;d>0&&this.kids[d-1].start>c.start;)d--;return this.kids.splice(d,0,c),this.end=Math.max(this.end,c.start+c.dur),this}render(t){for(let n of this.kids){if(n.start>t)break;if(n.done)continue;if(!n.fns){n.fns={};for(let d in n.to)if(!ne.has(d))if(d==="attr"){let g=n.to.attr;n.fns.attr=()=>g}else n.fns[d]=Ve(n.from&&d in n.from?n.from[d]:He(n.target,d),n.to[d])}let r=n.dur?Math.min(1,(t-n.start)/n.dur):1,o=n.ease(r),c={};for(let d in n.fns)c[d]=n.fns[d](o);z(n.target,c),n.to.onUpdate?.(),r>=1&&(n.done=!0)}}goto(t){this.dead||(t=Math.max(0,Math.min(t,this.end)),this.started||(this.started=!0,this.opts.onStart?.()),this.t=t,this.render(t),this.opts.onUpdate?.(),t>=this.end&&!this.completed&&(this.completed=!0,this.pause(),this.opts.onComplete?.()))}tick(t){if(this.raf=0,this.paused||this.dead)return;let n=(t-this.last)/1e3;this.last=t,n>.25&&(n=1/60),this.goto(this.t+n*this.ts),!this.paused&&!this.dead&&(this.raf=requestAnimationFrame(this.tick))}};var pe=new Set(["SCRIPT","STYLE","TEMPLATE","NOSCRIPT","LINK","META","HEAD","TITLE","BR","WBR","SOURCE","TRACK"]),re=new Set(["IMG","SVG","svg","VIDEO","CANVAS","PICTURE","IFRAME","OBJECT","EMBED"]),oe=new Set(["INPUT","TEXTAREA","SELECT","PROGRESS","METER"]),ue=e=>!e||e==="transparent"||/^rgba?\([^,)]+,[^,)]+,[^,)]+,\s*0*\.?0*%?\s*\)$/.test(e)||/\/\s*0*\.?0*%?\s*\)$/.test(e);function Ue(e){if(!ue(e.backgroundColor)||e.backgroundImage&&e.backgroundImage!=="none"||e.boxShadow&&e.boxShadow!=="none")return!0;for(let t of["Top","Right","Bottom","Left"]){let n=parseFloat(e[`border${t}Width`]),r=e[`border${t}Style`];if(n>0&&r!=="none"&&r!=="hidden"&&!ue(e[`border${t}Color`]))return!0}return!1}function We(e){for(let t of Array.from(e.childNodes))if(t.nodeType===3&&t.nodeValue&&t.nodeValue.trim())return!0;return!1}function me(e){for(let t of Array.from(e.children))if(t.tagName!=="BR"&&(re.has(t.tagName)||oe.has(t.tagName)||getComputedStyle(t).display!=="inline"||!me(t)))return!1;return!0}function _e(e){if(!e.textContent||!e.textContent.trim())return!1;for(let t of Array.from(e.children)){if(pe.has(t.tagName))continue;if(re.has(t.tagName)||oe.has(t.tagName))return!1;let n=getComputedStyle(t).display;if(n!=="inline"&&n!=="contents"||!me(t))return!1}return!0}function ze(e,t){if(t==="text"){let o=(e.textContent||"").replace(/\s+/g," ").trim();return`\u201C${o.length>18?o.slice(0,17)+"\u2026":o}\u201D`}let n=e.tagName.toLowerCase();if(t==="media")return n==="img"||n==="picture"?"image":n;let r=(e.getAttribute("class")||"").trim().split(/\s+/)[0];return r?`${n}.${r.slice(0,16)}`:n}function fe(e,t,n){let r=[],o=(a,u,T,C)=>{let x=a.getBoundingClientRect(),S={x:x.left-t.left,y:x.top-t.top,w:x.width,h:x.height};return r.push({id:r.length,el:a,kind:u,hasBox:T,rect:S,parent:C,label:ze(a,u),area:S.w*S.h}),r.length-1},c=(a,u,T)=>{if(pe.has(a.tagName))return;let C=a.getAttribute("data-assemble");if(C==="skip")return;let x=getComputedStyle(a);if(x.display==="none")return;let S=a.getBoundingClientRect(),R=S.width>=2&&S.height>=2,U=a.tagName;if(R&&!(T&&(U==="BODY"||U==="HTML"))){if(C==="block")return void o(a,"block",!1,u);if(re.has(U))return void o(a,"media",!1,u);if(oe.has(U))return void o(a,"box",!0,u);let D=Ue(x);if(We(a)||_e(a))return void o(a,"text",D,u);D&&(u=o(a,"box",!0,u))}for(let D of Array.from(a.children))c(D,u,!1)};if(c(e,-1,!0),r.length<=n)return r;let d=new Set;for(let a of r.filter(u=>u.parent!==-1).sort((u,T)=>u.area-T.area)){if(r.length-d.size<=n)break;d.add(a.id)}let g=a=>{for(;a!==-1&&d.has(a);)a=r[a].parent;return a},E=r.filter(a=>!d.has(a.id)),p=new Map;E.forEach((a,u)=>p.set(a.id,u));for(let a of E){let u=g(a.parent);a.parent=u===-1?-1:p.get(u)}return E.forEach((a,u)=>a.id=u),E}var he=typeof Intl<"u"?Intl.Segmenter:void 0,ge=he?new he(void 0,{granularity:"grapheme"}):null,Ke=e=>ge?Array.from(ge.segment(e),t=>t.segment):Array.from(e),Ge=160;function be(e,t){let n=document.createTreeWalker(e,NodeFilter.SHOW_TEXT,{acceptNode(p){let a=p.parentElement;return!a||a.closest("script,style,svg,textarea")?NodeFilter.FILTER_REJECT:p.nodeValue?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_REJECT}}),r=[];for(;n.nextNode();)r.push(n.currentNode);let o=r.reduce((p,a)=>p+(a.nodeValue||"").trim().length,0),c=t==="word"||t==="auto"&&o>Ge,d=[],g=[];for(let p of r){let a=p.nodeValue||"";if(!a.trim())continue;let u=c?a.match(/\s+|\S+/g)||[]:Ke(a),T=document.createDocumentFragment(),C=[];for(let x of u){let S;if(!x.trim())S=document.createTextNode(x);else{let R=document.createElement("span");R.textContent=x,R.style.visibility="hidden",R.setAttribute("data-cc-chunk",""),d.push(R),S=R}T.appendChild(S),C.push(S)}if(/flex|grid/.test(getComputedStyle(p.parentElement).display)){let x=document.createElement("span");x.appendChild(T),T.appendChild(x),C.splice(0,C.length,x)}p.parentNode.insertBefore(T,p),p.parentNode.removeChild(p),g.push({original:p,created:C})}let E=!1;return{chunks:d,restore(){if(!E){E=!0;for(let{original:p,created:a}of g){let u=a[0];u&&u.parentNode&&u.parentNode.insertBefore(p,u);for(let T of a)T.parentNode?.removeChild(T)}}}}}var K=[{name:"Atlas",color:"#6d5efc"},{name:"Nova",color:"#f2547d"},{name:"Echo",color:"#12a8a0"},{name:"Pixel",color:"#f08a24"},{name:"Orbit",color:"#2f80ed"},{name:"Juno",color:"#9b51e0"},{name:"Sol",color:"#d4a20b"},{name:"Kai",color:"#27ae60"}];function xe(e){if(Array.isArray(e)&&e.length)return e.slice();let t=Math.min(24,Math.max(1,typeof e=="number"?Math.round(e):5));return Array.from({length:t},(n,r)=>{let o=K[r%K.length];return r<K.length?{...o}:{name:`${o.name} ${Math.floor(r/K.length)+1}`,color:o.color}})}var ye="cursorcrew-css",je=`
+[data-assemble-pending]{visibility:hidden}
+.cc-layer{position:absolute;left:0;top:0;overflow:hidden;pointer-events:none}
+.cc-layer *{box-sizing:border-box}
+.cc-agent{position:absolute;left:0;top:0;width:0;height:0;will-change:transform;z-index:3}
+.cc-ic{position:absolute;display:none;overflow:visible;filter:drop-shadow(0 1px 2px rgba(0,0,0,.25))}
+.cc-agent[data-mode=arrow] .cc-arrow,.cc-agent[data-mode=cross] .cc-cross,.cc-agent[data-mode=beam] .cc-beam{display:block}
+.cc-arrow{left:-1px;top:-1px;width:18px;height:22px}
+.cc-cross{left:-9px;top:-9px;width:18px;height:18px}
+.cc-beam{left:-5px;top:-10px;width:10px;height:20px}
+.cc-tag{position:absolute;left:14px;top:18px;display:flex;align-items:center;gap:6px;white-space:nowrap;
+  font:600 11px/1 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;background:var(--c);
+  padding:4px 7px;border-radius:2px 8px 8px 8px;box-shadow:0 2px 6px rgba(0,0,0,.18);letter-spacing:.01em}
+.cc-tag::after{content:attr(data-action);font-weight:500;opacity:.82;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+.cc-tag[data-action=""]::after{display:none}
+.cc-noactions .cc-tag::after{display:none}
+.cc-nolabels .cc-tag{display:none}
+.cc-draw{position:absolute;left:0;top:0;width:0;height:0;visibility:hidden;opacity:0;z-index:1;
+  border:1.5px solid var(--c);background:color-mix(in srgb,var(--c) 7%,transparent)}
+.cc-draw[data-kind=text]{border-style:dashed;background:none}
+.cc-draw[data-kind=media],.cc-draw[data-kind=block]{background:repeating-linear-gradient(135deg,
+  color-mix(in srgb,var(--c) 14%,transparent) 0 6px,color-mix(in srgb,var(--c) 4%,transparent) 6px 12px)}
+.cc-dim{position:absolute;left:50%;top:100%;transform:translate(-50%,5px);font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+  color:#fff;background:var(--c);padding:3px 5px;border-radius:3px;white-space:nowrap}
+.cc-caret{position:absolute;left:0;top:0;width:2px;visibility:hidden;opacity:0;z-index:2;background:var(--c)}
+`;function we(){if(document.getElementById(ye))return;let e=document.createElement("style");e.id=ye,e.textContent=je,document.head.appendChild(e)}function ve(e,t,n){let r=document.createElement("div");r.className="cc-layer"+(t?"":" cc-nolabels")+(n?"":" cc-noactions"),r.setAttribute("aria-hidden","true");let o=document.documentElement;return r.style.width=Math.max(o.scrollWidth,document.body.scrollWidth)+"px",r.style.height=Math.max(o.scrollHeight,document.body.scrollHeight)+"px",r.style.zIndex=String(e),document.body.appendChild(r),r}var qe='<svg class="cc-ic cc-arrow" viewBox="0 0 18 22"><path d="M1.5 1.5v16.2l4.3-4.1 2.9 6.6 2.7-1.2-2.9-6.5h6z" fill="var(--c)" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg><svg class="cc-ic cc-cross" viewBox="0 0 18 18"><path d="M9 1v16M1 9h16" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/><path d="M9 1v16M1 9h16" stroke="var(--c)" stroke-width="1.6" stroke-linecap="round"/></svg><svg class="cc-ic cc-beam" viewBox="0 0 10 20"><path d="M2 1.5h6M5 1.5v17M2 18.5h6" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/><path d="M2 1.5h6M5 1.5v17M2 18.5h6" stroke="var(--c)" stroke-width="1.6" stroke-linecap="round"/></svg>';function Te(e,t){let n=document.createElement("div");n.className="cc-agent",n.dataset.mode="arrow",n.style.setProperty("--c",t.color),n.innerHTML=qe;let r=document.createElement("div");r.className="cc-tag",r.textContent=t.name,r.setAttribute("data-action",""),n.appendChild(r);let o=document.createElement("div");return o.className="cc-caret",o.style.setProperty("--c",t.color),e.appendChild(n),e.appendChild(o),{el:n,tag:r,caret:o,config:t}}function Ee(e,t,n,r){let o=document.createElement("div");o.className="cc-draw",o.dataset.kind=t,o.style.setProperty("--c",n);let c=null;return r&&(c=document.createElement("div"),c.className="cc-dim",o.appendChild(c)),e.appendChild(o),{box:o,size:c}}var F=(e,t,n)=>Math.min(n,Math.max(t,e)),Se=(e,t)=>Math.hypot(e.x-t.x,e.y-t.y),v={travel:e=>F(.22+e/1700,.28,.85),draw:e=>F(.32+Math.sqrt(e)/1500,.38,.95),frame:e=>F(.18+Math.sqrt(e)/2600,.2,.45),fade:.3,sweep:.6,perChar:.028,perWord:.075,typeMax:1.7,gap:.06},ke=["visibility","opacity","clip-path","-webkit-clip-path"],Me="power2.inOut",O={immediateRender:!1};function Ae(e,t){we();let n=new Map,r=s=>{if(n.has(s))return;let i={};for(let f of ke)i[f]=[s.style.getPropertyValue(f),s.style.getPropertyPriority(f)];n.set(s,{hadStyle:s.hasAttribute("style"),props:i})},o=ve(t.zIndex,t.labels,t.actions),c=o.getBoundingClientRect(),d=fe(e,c,t.maxTasks),g=d.map(s=>parseFloat(getComputedStyle(s.el).opacity)||1);r(e),e.style.visibility="hidden",e.removeAttribute("data-assemble-pending");let E=d.map(s=>(r(s.el),s.el.style.visibility="hidden",s.kind==="text"?be(s.el,t.typing):null)),p=xe(t.agents).map(s=>Te(o,s)),a=e.getBoundingClientRect(),u=F(a.top,0,innerHeight),T=F(a.bottom,0,innerHeight),C=F(a.left,0,innerWidth),x=F(a.right,0,innerWidth),S={x:(C+x)/2-c.left,y:u+Math.min(120,(T-u)*.25)-c.top},R,U=new Promise(s=>R=s),D=!1,se=()=>{if(!D){D=!0,m.kill();for(let s of E)s?.restore();n.forEach((s,i)=>{for(let f of ke){let[l,b]=s.props[f];l?i.style.setProperty(f,l,b):i.style.removeProperty(f)}!s.hadStyle&&!i.getAttribute("style")&&i.removeAttribute("style")}),o.remove(),R()}},m=new V({paused:!0,onStart:()=>t.onStart?.(),onUpdate:()=>t.onProgress?.(m.progress()),onComplete:()=>{t.cleanup?se():R(),t.onComplete?.()}}),I=p.map((s,i)=>{let f=(i-(p.length-1)/2)*34,l={x:S.x+f,y:S.y+i%2*18};return m.fromTo(s.el,{x:l.x,y:l.y,scale:0,autoAlpha:0},{scale:1,autoAlpha:1,duration:.42,ease:"back.out(2)"},i*.07),{pos:l,free:.45+i*.07,last:0}}),W=(s,i,f)=>m.set(p[s].tag,{attr:{"data-action":i}},f),L=(s,i,f)=>m.set(p[s].el,{attr:{"data-mode":i}},f),Y=(s,i,f,l)=>{let b=I[s].pos;m.fromTo(p[s].el,{x:b.x,y:b.y},{x:i.x,y:i.y,duration:l,ease:Me,...O},f),I[s].pos={...i}},X=(s,i,f,l,b,w)=>{let{box:M,size:k}=Ee(o,f,p[s].config.color,w),{x:y,y:A,w:$,h:B}=i.rect;z(M,{x:y,y:A}),m.set(M,{autoAlpha:1},l);let P={width:$,height:B,duration:b,ease:Me,...O};return k&&(P.onUpdate=()=>{k.textContent=`${Math.round(parseFloat(M.style.width)||0)} \xD7 ${Math.round(parseFloat(M.style.height)||0)}`}),m.fromTo(M,{width:0,height:0},P,l),Y(s,{x:y+$,y:A+B},l,b),M},Re=(s,i)=>{m.set(s.el,{visibility:"visible"},i),m.fromTo(s.el,{opacity:0},{opacity:g[s.id],duration:v.fade,ease:"power1.out",...O},i)},Ne=(s,i,f)=>{let l=f;if(i.kind==="media"||i.kind==="block"){W(s,`placing ${i.label}`,l),L(s,"cross",l);let h=v.draw(i.area),N=X(s,i,i.kind,l,h,!0);return l+=h,m.set(i.el,{visibility:"visible"},l),m.fromTo(i.el,{clipPath:"inset(0% 0% 100% 0%)"},{clipPath:"inset(0% 0% 0% 0%)",duration:v.sweep,ease:"power2.out",...O},l),m.to(N,{autoAlpha:0,duration:v.sweep,...O},l),L(s,"arrow",l),l+v.sweep*.6}let b=null;if(i.hasBox){W(s,`drawing ${i.kind==="text"?i.el.tagName.toLowerCase():i.label}`,l),L(s,"cross",l);let h=v.draw(i.area);if(b=X(s,i,"box",l,h,!0),l+=h,Re(i,l),m.to(b,{autoAlpha:0,duration:v.fade,...O},l),L(s,"arrow",l),i.kind==="box")return l+v.fade*.5;l+=v.fade*.6}let w=E[i.id].chunks;if(!b){W(s,"text box",l),L(s,"cross",l);let h=v.frame(i.area);b=X(s,i,"text",l,h,!1),l+=h,m.set(i.el,{visibility:"visible"},l)}if(!w.length)return l;let M=w.map(h=>{let N=h.getBoundingClientRect();return{x:N.right-c.left,y:N.top-c.top,h:N.height}}),k=w[0].getBoundingClientRect(),y={x:k.left-c.left,y:k.top-c.top,h:k.height},A=h=>({x:h.x+9,y:h.y+h.h*.55}),$=w.some(h=>/\S\s*\S/.test(h.textContent||"")),B=F(w.length*($?v.perWord:v.perChar),.2,v.typeMax),P=.22;Y(s,A(y),l,P),L(s,"beam",l+P*.5),l+=P,W(s,`typing ${i.label}`,l);let Q=p[s].caret;m.set(Q,{x:y.x,y:y.y,height:y.h,autoAlpha:1},l);let ie={n:0},J=0,Z=w.length;return m.fromTo(ie,{n:0},{n:Z,duration:B,ease:"none",...O,onUpdate:()=>{let h=Math.min(Z,Math.round(ie.n));if(h>J)for(let H=J;H<h;H++)w[H].style.visibility="";else for(let H=h;H<J;H++)w[H].style.visibility="hidden";J=h;let N=h===0?y:M[h-1];z(Q,{x:N.x,y:N.y,height:N.h}),z(p[s].el,A(N))}},l),l+=B,I[s].pos=A(M[Z-1]),m.set(Q,{autoAlpha:0},l+.12),m.to(b,{autoAlpha:0,duration:.25,...O},l),L(s,"arrow",l+.12),l+.08},G=d.slice().sort((s,i)=>Math.round(s.rect.y/24)-Math.round(i.rect.y/24)||s.rect.x-i.rect.x||s.id-i.id),_=new Array(d.length).fill(-1);for(;G.length;){let s=0;for(let y=1;y<I.length;y++)I[y].free<I[s].free&&(s=y);let i=I[s],f=-1,l=1/0,b=0,w=0,M=0;for(let y=0;y<G.length&&M<10;y++){let A=G[y];if(A.parent!==-1&&_[A.parent]<0)continue;let $=v.travel(Se(i.pos,A.rect)),B=Math.max(i.free+$,A.parent===-1?0:_[A.parent]+.05),P=B+M*.04;P<l&&(l=P,f=y,b=B,w=$),M++}f<0&&(f=0,w=v.travel(Se(i.pos,G[0].rect)),b=i.free+w);let k=G.splice(f,1)[0];W(s,`\u2192 ${k.label}`,b-w),Y(s,{x:k.rect.x,y:k.rect.y},b-w,w),_[k.id]=Ne(s,k,b),i.free=_[k.id]+v.gap,i.last=_[k.id]}let Ie=Math.max(.5,..._);return p.forEach((s,i)=>{W(i,"done \u2713",I[i].last+.05),L(i,"arrow",I[i].last+.05),m.to(s.el,{autoAlpha:0,scale:.6,y:"-=14",duration:.35,ease:"power2.in",...O},Ie+.35+i*.05)}),t.duration&&t.duration>0?m.timeScale(m.duration()/t.duration):m.timeScale(t.speed||1),{tl:m,finished:U,teardown:se}}var q=()=>{};function Ce(e,t={}){let n=typeof e=="string"?document.querySelector(e):e;if(!n)throw new Error(`cursorcrew: target not found (${String(e)})`);let r={agents:5,speed:1,typing:"auto",maxTasks:250,cleanup:!0,zIndex:2147483e3,labels:!0,actions:!0,autoplay:!0,trigger:"immediate",reducedMotion:"respect",...t};if(r.reducedMotion==="respect"&&typeof matchMedia<"u"&&matchMedia("(prefers-reduced-motion: reduce)").matches)return n.removeAttribute("data-assemble-pending"),r.onComplete&&queueMicrotask(r.onComplete),{timeline:new V({paused:!0}),finished:Promise.resolve(),play:q,pause:q,finish:q,replay:q,destroy:q};let o=Ae(n,r),c=null,d=()=>{c?.disconnect(),c=null};return r.autoplay&&(r.trigger==="viewport"&&n!==document.body&&typeof IntersectionObserver<"u"?(c=new IntersectionObserver(g=>{g.some(E=>E.isIntersecting)&&(d(),o.tl.play())},{threshold:.15}),c.observe(n)):o.tl.play()),{get timeline(){return o.tl},get finished(){return o.finished},play:()=>{o.tl.play()},pause:()=>{o.tl.pause()},finish(){d(),o.tl.progress(1)},replay(){d(),o.teardown(),o=Ae(n,r),o.tl.play()},destroy(){d(),o.teardown()}}}return De(Je);})();
+
+</script>
+<script type="text/plain" id="engine">
+/* AgentOS application-runtime-sdk/1.1.0 的多光标实验版。
+   由下方 playerSource 编译，调试台额外注入实时参数、区块进度和超时通知。 */
+const { assemble } = CursorCrew;
+const viewAttribute = "data-agentos-preview-view";
+const regionAttribute = "data-agentos-preview-id";
+const revisionAttribute = "data-agentos-preview-revision";
+const maskAttribute = "data-agentos-preview-masked";
+const identifier = /^[A-Za-z0-9_.-]{1,64}$/;
+const maxRegions = 64;
+const colors = [
+    "#6558e8",
+    "#07998d",
+    "#e4741f",
+    "#d74085",
+    "#2873df",
+    "#82921c",
+    "#b749da",
+    "#cb4747",
+];
+const crewClass = "cc-layer";
+const crewStyleId = "cursorcrew-css";
+const crewStyles = ["visibility", "opacity", "clip-path", "-webkit-clip-path"];
+function validIdentifier(value) {
+    return typeof value === "string" && identifier.test(value);
+}
+function validRevision(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+function readRegions() {
+    const views = document.querySelectorAll(`[${viewAttribute}]`);
+    if (views.length !== 1)
+        return;
+    const root = views[0];
+    const view = root.getAttribute(viewAttribute);
+    if (!validIdentifier(view))
+        return;
+    const elements = root.querySelectorAll(`[${regionAttribute}]`);
+    if (elements.length > maxRegions || root.hasAttribute(regionAttribute)) {
+        return;
+    }
+    const regions = new Map();
+    for (const element of elements) {
+        if (!(element instanceof HTMLElement) || element.parentElement?.closest(`[${regionAttribute}]`))
+            return;
+        const id = element.getAttribute(regionAttribute);
+        const rawRevision = element.getAttribute(revisionAttribute);
+        if (!validIdentifier(id) || !rawRevision ||
+            !/^[1-9]\d{0,15}$/.test(rawRevision))
+            return;
+        const revision = Number(rawRevision);
+        if (!validRevision(revision) || regions.has(id))
+            return;
+        regions.set(id, { id, revision, element });
+    }
+    return { view, regions };
+}
+function viewportRect(element) {
+    if (!element.isConnected)
+        return;
+    const style = getComputedStyle(element);
+    if (style.visibility !== "visible" || Number(style.opacity) === 0)
+        return;
+    if (typeof element.checkVisibility === "function" &&
+        !element.checkVisibility({
+            opacityProperty: true,
+            visibilityProperty: true,
+        }))
+        return;
+    const rect = element.getBoundingClientRect();
+    let { top, right, bottom, left } = rect;
+    for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const parentStyle = getComputedStyle(parent);
+        if (parentStyle.overflowX === "visible" && parentStyle.overflowY === "visible")
+            continue;
+        const edge = parent.getBoundingClientRect();
+        if (parentStyle.overflowX !== "visible") {
+            left = Math.max(left, edge.left);
+            right = Math.min(right, edge.right);
+        }
+        if (parentStyle.overflowY !== "visible") {
+            top = Math.max(top, edge.top);
+            bottom = Math.min(bottom, edge.bottom);
+        }
+    }
+    const x = Math.max(0, left);
+    const y = Math.max(0, top);
+    const width = Math.min(innerWidth, right) - x;
+    const height = Math.min(innerHeight, bottom) - y;
+    if (width < 2 || height < 2)
+        return;
+    return { x, y, width, height };
+}
+function restoreAttribute(element, name, original) {
+    if (original === null)
+        element.removeAttribute(name);
+    else
+        element.setAttribute(name, original);
+}
+function removeMask(plan, element) {
+    if (!plan.masks.has(element))
+        return;
+    restoreAttribute(element, maskAttribute, plan.masks.get(element) ?? null);
+    plan.masks.delete(element);
+}
+function reveal(plan, element, accent, targetDurationMs) {
+    const previousMode = element.getAttribute("data-assemble");
+    const previousPending = element.getAttribute("data-assemble-pending");
+    const existingLayers = new Set(document.body.getElementsByClassName(crewClass));
+    const existingStyle = document.getElementById(crewStyleId);
+    const hadInlineStyles = element.hasAttribute("style");
+    const existingProperties = crewStyles.map((property) => ({
+        property,
+        value: element.style.getPropertyValue(property),
+        priority: element.style.getPropertyPriority(property),
+    }));
+    const restore = () => {
+        restoreAttribute(element, "data-assemble", previousMode);
+        restoreAttribute(element, "data-assemble-pending", previousPending);
+    };
+    element.setAttribute("data-assemble", "block");
+    try {
+        const agents = [{ name: "Agent", color: accent }];
+        const crew = assemble(element, {
+            agents,
+            duration: targetDurationMs / 1000,
+            cleanup: true,
+            labels: false,
+            actions: false,
+        });
+        return {
+            finished: crew.finished,
+            stop: () => {
+                crew.destroy();
+                restore();
+            },
+        };
+    }
+    catch (error) {
+        for (const { property, value, priority } of existingProperties) {
+            element.style.setProperty(property, value, priority);
+        }
+        if (!hadInlineStyles && !element.getAttribute("style")) {
+            element.removeAttribute("style");
+        }
+        for (const layer of Array.from(document.body.getElementsByClassName(crewClass))) {
+            if (!existingLayers.has(layer))
+                layer.remove();
+        }
+        restore();
+        throw error;
+    }
+    finally {
+        if (!existingStyle)
+            plan.crewStyle = document.getElementById(crewStyleId);
+    }
+}
+function highlight(rect, accent, targetDurationMs) {
+    const layer = document.createElement("div");
+    layer.setAttribute("aria-hidden", "true");
+    Object.assign(layer.style, {
+        position: "fixed",
+        pointerEvents: "none",
+        zIndex: "2147483000",
+        boxSizing: "border-box",
+        left: `${rect.x}px`,
+        top: `${rect.y}px`,
+        width: `${rect.width}px`,
+        height: `${rect.height}px`,
+        outline: `2px solid ${accent}`,
+        borderRadius: "4px",
+    });
+    const cursor = document.createElement("div");
+    Object.assign(cursor.style, {
+        position: "absolute",
+        left: "min(12px, 50%)",
+        top: "min(8px, 50%)",
+        width: "15px",
+        height: "20px",
+        backgroundColor: accent,
+        clipPath: "polygon(0 0, 100% 56%, 53% 60%, 69% 92%, 48% 100%, 31% 66%, 0 89%)",
+    });
+    layer.append(cursor);
+    document.body.append(layer);
+    const options = { duration: targetDurationMs, easing: "ease-out" };
+    try {
+        const frame = layer.animate([{ opacity: 0 }, { opacity: 1, offset: 0.28 }, {
+                opacity: 0,
+            }], options);
+        const pointer = cursor.animate([{ transform: "translate(-8px, -8px)" }, {
+                transform: "translate(0, 0)",
+            }], options);
+        return {
+            finished: Promise.allSettled([frame.finished, pointer.finished]),
+            stop: () => {
+                frame.cancel();
+                pointer.cancel();
+                layer.remove();
+            },
+        };
+    }
+    catch (error) {
+        layer.remove();
+        throw error;
+    }
+}
+function createPreviewAnimator(postMessage, config, observe) {
+    const { cursorCount, staggerMs, maxTargets, prepareTimeoutMs, playTimeoutMs, targetDurationMs } = config;
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    let plan;
+    let closed = false;
+    let rendered = false;
+    let acceptedPlan = false;
+    function send(data) {
+        if (!closed)
+            postMessage({ protocolVersion: 1, ...data });
+    }
+    function end(status) {
+        const current = plan;
+        if (!current)
+            return;
+        plan = undefined;
+        current.controller.abort();
+        clearTimeout(current.timer);
+        clearTimeout(current.staggerTimer);
+        for (const stop of current.stopEffects)
+            stop();
+        current.stopEffects.clear();
+        current.crewStyle?.remove();
+        for (const element of current.masks.keys())
+            removeMask(current, element);
+        current.style?.remove();
+        if (status && !closed) {
+            send({ kind: "preview:finished", planId: current.id, status });
+        }
+    }
+    function describe(requestId) {
+        const current = readRegions();
+        const response = { kind: "preview:manifest", requestId };
+        if (!current) {
+            send(response);
+            return;
+        }
+        const regions = [...current.regions.values()].map(({ id, revision }) => ({
+            id,
+            revision,
+        }));
+        send({ ...response, view: current.view, regions });
+    }
+    function prepare(planId, message) {
+        const reply = (targetIds) => send({ kind: "preview:prepared", planId, targetIds });
+        if (plan?.id === planId) {
+            reply(plan.targets.map(({ id }) => id));
+            return;
+        }
+        if (acceptedPlan) {
+            reply([]);
+            return;
+        }
+        const requested = message.targets;
+        if (!Array.isArray(requested) || requested.length > maxRegions ||
+            document.hidden || reducedMotion.matches) {
+            reply([]);
+            return;
+        }
+        const available = readRegions();
+        if (!available || available.view !== message.view) {
+            reply([]);
+            return;
+        }
+        const effects = new Map();
+        for (const item of requested) {
+            if (typeof item !== "object" || item === null ||
+                !validIdentifier(item.id) ||
+                !validRevision(item.revision) ||
+                (item.effect !== "reveal" && item.effect !== "highlight") ||
+                effects.has(item.id)) {
+                reply([]);
+                return;
+            }
+            effects.set(item.id, { revision: item.revision, effect: item.effect });
+        }
+        const targets = [];
+        for (const region of available.regions.values()) {
+            const effect = effects.get(region.id);
+            if (effect?.revision !== region.revision || !viewportRect(region.element))
+                continue;
+            targets.push({ ...region, effect: effect.effect });
+            if (targets.length === maxTargets)
+                break;
+        }
+        if (targets.length === 0) {
+            reply([]);
+            return;
+        }
+        const current = {
+            id: planId,
+            view: available.view,
+            targets,
+            controller: new AbortController(),
+            masks: new Map(),
+            stopEffects: new Set(),
+            playing: false,
+        };
+        plan = current;
+        try {
+            for (const target of targets) {
+                if (target.effect !== "reveal")
+                    continue;
+                current.masks.set(target.element, target.element.getAttribute(maskAttribute));
+                target.element.setAttribute(maskAttribute, planId);
+            }
+            if (current.masks.size > 0) {
+                const style = document.createElement("style");
+                current.style = style;
+                style.textContent =
+                    `[${maskAttribute}="${planId}"] { opacity: 0 !important; visibility: hidden !important }`;
+                document.head.append(style);
+            }
+            const { signal } = current.controller;
+            reducedMotion.addEventListener("change", () => {
+                if (reducedMotion.matches)
+                    end("cancelled");
+            }, { signal });
+            document.addEventListener("visibilitychange", () => {
+                if (document.hidden)
+                    end("cancelled");
+            }, { signal });
+            globalThis.addEventListener("pagehide", () => end("cancelled"), {
+                signal,
+            });
+            current.timer = setTimeout(() => { observe("prepare-timeout"); end("skipped"); }, prepareTimeoutMs);
+        }
+        catch {
+            end();
+            reply([]);
+            return;
+        }
+        acceptedPlan = true;
+        reply(targets.map(({ id }) => id));
+    }
+    function play(current) {
+        if (current.playing)
+            return;
+        if (document.hidden || reducedMotion.matches) {
+            end("skipped");
+            return;
+        }
+        current.playing = true;
+        clearTimeout(current.timer);
+        current.timer = setTimeout(() => { observe("play-timeout"); end("cancelled"); }, playTimeoutMs);
+        const { signal } = current.controller;
+        const stop = () => end("cancelled");
+        for (const event of ["resize", "scroll", "pointerdown", "keydown", "focusin"]) {
+            globalThis.addEventListener(event, stop, {
+                signal,
+                passive: true,
+                capture: true,
+            });
+        }
+        let nextTarget = 0;
+        let shown = false;
+        async function runCursor(accent) {
+            try {
+                while (!signal.aborted && nextTarget < current.targets.length) {
+                    const target = current.targets[nextTarget++];
+                    removeMask(current, target.element);
+                    const latest = readRegions();
+                    const registered = latest?.regions.get(target.id);
+                    if (latest?.view !== current.view ||
+                        registered?.element !== target.element ||
+                        registered.revision !== target.revision)
+                        continue;
+                    const rect = viewportRect(target.element);
+                    if (!rect)
+                        continue;
+                    const effect = target.effect === "reveal"
+                        ? reveal(current, target.element, accent, targetDurationMs)
+                        : highlight(rect, accent, targetDurationMs);
+                    current.stopEffects.add(effect.stop);
+                    observe("start", target.id);
+                    await effect.finished;
+                    if (signal.aborted)
+                        return;
+                    current.stopEffects.delete(effect.stop);
+                    effect.stop();
+                    shown = true;
+                    observe("done", target.id);
+                }
+                if (!signal.aborted && current.stopEffects.size === 0) {
+                    end(shown ? "completed" : "skipped");
+                }
+            }
+            catch {
+                if (!signal.aborted)
+                    end("skipped");
+            }
+        }
+        function startCursor(index) {
+            if (signal.aborted || nextTarget >= current.targets.length)
+                return;
+            void runCursor(colors[index % colors.length]);
+            if (signal.aborted || index + 1 >= cursorCount || nextTarget >= current.targets.length) {
+                return;
+            }
+            if (staggerMs > 0) {
+                current.staggerTimer = setTimeout(() => startCursor(index + 1), staggerMs);
+            }
+            else {
+                startCursor(index + 1);
+            }
+        }
+        startCursor(0);
+    }
+    return {
+        markRendered() {
+            if (rendered || closed)
+                return;
+            rendered = true;
+            send({ kind: "preview:hello", animationVersion: 1 });
+        },
+        receive(message) {
+            if (!rendered || closed || typeof message.kind !== "string")
+                return false;
+            if (message.kind === "preview:describe") {
+                if (validIdentifier(message.requestId))
+                    describe(message.requestId);
+                return true;
+            }
+            switch (message.kind) {
+                case "preview:prepare":
+                    if (validIdentifier(message.planId))
+                        prepare(message.planId, message);
+                    return true;
+                case "preview:play":
+                    if (plan && message.planId === plan.id)
+                        play(plan);
+                    return true;
+                case "preview:cancel":
+                    if (plan && message.planId === plan.id)
+                        end("cancelled");
+                    return true;
+            }
+            return false;
+        },
+        close() {
+            closed = true;
+            end();
+        },
+    };
+}
+</script>
+<!-- 仅用于本地导出，不在浏览器内执行 TypeScript。 -->
+<script type="text/plain" id="nativeSdkSource">
+import {
+  assemble,
+  type AssembleOptions,
+  type Crew,
+} from "@bokijonovm/cursorcrew";
+
+const viewAttribute = "data-agentos-preview-view";
+const regionAttribute = "data-agentos-preview-id";
+const revisionAttribute = "data-agentos-preview-revision";
+const maskAttribute = "data-agentos-preview-masked";
+const identifier = /^[A-Za-z0-9_.-]{1,64}$/;
+const maxRegions = 64;
+// 宿主确认构建和正式播放各自有超时保护，防止中断时残留遮罩。
+const prepareTimeoutMs = 60000;
+const playTimeoutMs = 60000;
+const followScroll = true;
+const crewOptions: AssembleOptions = {
+  agents: 6,
+  duration: 0,
+  speed: 1.5,
+  typing: "auto",
+  maxTasks: 250,
+  labels: true,
+  actions: true,
+  trigger: "immediate",
+  autoplay: true,
+  cleanup: true,
+  zIndex: 2147483000,
+  reducedMotion: "respect",
+};
+const crewClass = "cc-layer";
+const crewStyleId = "cursorcrew-css";
+
+interface Region {
+  id: string;
+  revision: number;
+}
+
+interface Target extends Region {
+  element: HTMLElement;
+}
+
+interface Plan {
+  id: string;
+  view: string;
+  targets: Target[];
+  controller: AbortController;
+  masks: Map<HTMLElement, string | null>;
+  style?: HTMLStyleElement;
+  timer?: ReturnType<typeof setTimeout>;
+  overlay?: HTMLElement;
+  crew?: Crew;
+  crewStyle?: HTMLElement | null;
+  playing: boolean;
+}
+
+type Status = "completed" | "skipped" | "cancelled";
+type Send = (data: Record<string, unknown>) => void;
+
+function validIdentifier(value: unknown): value is string {
+  return typeof value === "string" && identifier.test(value);
+}
+
+function validRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function readRegions() {
+  const views = document.querySelectorAll(`[${viewAttribute}]`);
+  if (views.length !== 1) return;
+
+  const root = views[0];
+  const view = root.getAttribute(viewAttribute);
+  if (!validIdentifier(view)) return;
+
+  const elements = root.querySelectorAll(`[${regionAttribute}]`);
+  if (elements.length > maxRegions || root.hasAttribute(regionAttribute)) {
+    return;
+  }
+
+  const regions = new Map<string, Target>();
+  for (const element of elements) {
+    if (
+      !(element instanceof HTMLElement) || element.parentElement?.closest(
+        `[${regionAttribute}]`,
+      )
+    ) return;
+
+    const id = element.getAttribute(regionAttribute);
+    const rawRevision = element.getAttribute(revisionAttribute);
+    if (
+      !validIdentifier(id) || !rawRevision ||
+      !/^[1-9]\d{0,15}$/.test(rawRevision)
+    ) return;
+
+    const revision = Number(rawRevision);
+    if (!validRevision(revision) || regions.has(id)) return;
+    regions.set(id, { id, revision, element });
+  }
+  const viewport = root.closest<HTMLElement>("#application-scroll-viewport") ??
+    document.scrollingElement;
+  if (viewport) return { view, regions, viewport };
+}
+
+function scrollBounds(viewport: Element) {
+  const documentScroll = viewport === document.scrollingElement;
+  const rect = viewport.getBoundingClientRect();
+  const top = documentScroll ? 0 : Math.max(0, rect.top + viewport.clientTop);
+  const left = documentScroll
+    ? 0
+    : Math.max(0, rect.left + viewport.clientLeft);
+  const bottom = documentScroll ? innerHeight : Math.min(
+    innerHeight,
+    rect.top + viewport.clientTop + viewport.clientHeight,
+  );
+  const right = documentScroll ? innerWidth : Math.min(
+    innerWidth,
+    rect.left + viewport.clientLeft + viewport.clientWidth,
+  );
+  const limit = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+  return { viewport, top, left, bottom, right, limit };
+}
+
+type Bounds = ReturnType<typeof scrollBounds>;
+
+// 应用主视口下方的内容可以随光标滚入。内嵌表格、侧栏等仍只展示它们自己的可见部分。
+function drawableRect(element: HTMLElement, bounds: Bounds) {
+  if (!element.isConnected) return;
+  const style = getComputedStyle(element);
+  if (style.visibility !== "visible" || Number(style.opacity) === 0) return;
+  // 关闭的详情、滚动容器和被隐藏的祖先仍可能给后代留下布局矩形。
+  if (
+    typeof element.checkVisibility === "function" &&
+    !element.checkVisibility({
+      opacityProperty: true,
+      visibilityProperty: true,
+    })
+  ) return;
+  const rect = element.getBoundingClientRect();
+  let { top, right, bottom, left } = rect;
+  for (
+    let parent = element.parentElement;
+    parent && parent !== bounds.viewport && parent !== document.body;
+    parent = parent.parentElement
+  ) {
+    const parentStyle = getComputedStyle(parent);
+    if (
+      parentStyle.overflowX === "visible" && parentStyle.overflowY === "visible"
+    ) continue;
+    const edge = parent.getBoundingClientRect();
+    if (parentStyle.overflowX !== "visible") {
+      left = Math.max(left, edge.left);
+      right = Math.min(right, edge.right);
+    }
+    if (parentStyle.overflowY !== "visible") {
+      top = Math.max(top, edge.top);
+      bottom = Math.min(bottom, edge.bottom);
+    }
+  }
+  const x = Math.max(bounds.left, left);
+  const y = Math.max(bounds.top, top);
+  const width = Math.min(bounds.right, right) - x;
+  const remaining = bounds.limit - bounds.viewport.scrollTop;
+  const height = Math.min(bounds.bottom + remaining, bottom) - y;
+  if (width < 2 || height < 2) return;
+  return { x, y, width, height };
+}
+
+function restoreAttribute(
+  element: Element,
+  name: string,
+  original: string | null,
+) {
+  if (original === null) element.removeAttribute(name);
+  else element.setAttribute(name, original);
+}
+
+function removeMask(plan: Plan, element: HTMLElement) {
+  if (!plan.masks.has(element)) return;
+  const previous = plan.masks.get(element) ?? null;
+  if (element.getAttribute(maskAttribute) === plan.id) {
+    restoreAttribute(element, maskAttribute, previous);
+  }
+  // 在等待确认时，页面可能用带有同一遮罩的副本替换原节点。
+  if (!element.isConnected) {
+    const id = element.getAttribute(regionAttribute);
+    for (
+      const replacement of document.querySelectorAll(
+        `[${maskAttribute}="${plan.id}"]`,
+      )
+    ) {
+      if (replacement.getAttribute(regionAttribute) === id) {
+        restoreAttribute(replacement, maskAttribute, previous);
+      }
+    }
+  }
+  plan.masks.delete(element);
+}
+
+// 不复制会运行脚本、嵌入文档、重启媒体或持有敏感状态的区域。
+// 在 cloneNode 之前检查自定义元素，避免触发其构造和连接回调。
+function canCopy(element: HTMLElement) {
+  if (element.matches('[data-assemble="skip"]')) return false;
+  const forbidden = [
+    "script",
+    "link",
+    "base",
+    "meta",
+    "template",
+    "iframe",
+    "object",
+    "embed",
+    "audio",
+    "video",
+    "picture",
+    "source",
+    "canvas",
+    "foreignObject",
+    "animate",
+    "set",
+    "animateMotion",
+    "animateTransform",
+    "dialog",
+    "[is]",
+    "[autofocus]",
+    "[contenteditable]",
+    'input[type="password"]',
+    'input[type="file"]',
+    'input[type="radio"]',
+  ].join(",");
+  if (
+    element.matches("style") || element.matches(forbidden) ||
+    element.querySelector(forbidden)
+  ) {
+    return false;
+  }
+  for (const node of [element, ...element.querySelectorAll("*")]) {
+    if (node.localName.includes("-") || node.shadowRoot) return false;
+    if (node.getAttributeNames().some((name) => /^on/i.test(name))) {
+      return false;
+    }
+    if (
+      node instanceof HTMLImageElement && (!node.complete || !node.naturalWidth)
+    ) return false;
+  }
+  return true;
+}
+
+// 在隔离副本中拆分文字，保留 React 正在使用的节点、表单归属和事件绑定。
+function copyRegion(element: HTMLElement, bounds: Bounds) {
+  const clip = drawableRect(element, bounds);
+  if (!clip || !canCopy(element)) return;
+  const rect = element.getBoundingClientRect();
+  const copy = element.cloneNode(true) as HTMLElement;
+  const sources = [element, ...element.querySelectorAll("*")];
+  const copies = [copy, ...copy.querySelectorAll("*")];
+  for (const [index, node] of copies.entries()) {
+    // 图表组件会内嵌主题样式。副本已读取计算样式，不向文档重复插入样式表。
+    if (node.localName === "style") {
+      node.remove();
+      continue;
+    }
+    for (
+      const key of [
+        "id",
+        "name",
+        "form",
+        "for",
+        "tabindex",
+        "accesskey",
+        "data-assemble-pending",
+        viewAttribute,
+        regionAttribute,
+        revisionAttribute,
+        maskAttribute,
+      ]
+    ) node.removeAttribute(key);
+    // 保持原有选择器和继承样式的布局结果，避免依赖副本的祖先或重复 ID。
+    if (!(node instanceof HTMLElement || node instanceof SVGElement)) continue;
+    const source = sources[index];
+    const computed = getComputedStyle(source);
+    for (const key of computed) {
+      if (key === "visibility" || key.startsWith("--")) continue;
+      node.style.setProperty(key, computed.getPropertyValue(key));
+    }
+    node.style.animation = "none";
+    node.style.transition = "none";
+    node.style.pointerEvents = "none";
+    // CursorCrew 会主动把打字目标设为可见，动作标签也会包含文本。
+    // 仅保留不可见子树的布局占位，不把其内容交给扫描器。
+    if (
+      source !== element && source instanceof HTMLElement &&
+      computed.display !== "contents" && !drawableRect(source, bounds)
+    ) {
+      node.replaceChildren();
+      node.setAttribute("data-assemble", "skip");
+      node.style.setProperty("visibility", "hidden", "important");
+    } else if (node.getAttribute("data-assemble") === "skip") {
+      node.style.visibility = "visible";
+    }
+  }
+  const frame = document.createElement("div");
+  Object.assign(frame.style, {
+    position: "absolute",
+    overflow: "hidden",
+    contain: "paint",
+    left: `${clip.x}px`,
+    top: `${clip.y}px`,
+    width: `${clip.width}px`,
+    height: `${clip.height}px`,
+  });
+  Object.assign(copy.style, {
+    boxSizing: "border-box",
+    position: "absolute",
+    margin: "0",
+    transform: "none",
+    inset: "auto",
+    left: `${rect.left - clip.x}px`,
+    top: `${rect.top - clip.y}px`,
+    width: `${rect.width}px`,
+    height: `${rect.height}px`,
+  });
+  frame.append(copy);
+  return frame;
+}
+
+// 这个浮层由 CursorCrew 按文档坐标创建。将它和页面副本置于同一个裁剪窗口，
+// 无论滚动的是模板 ScrollArea 还是文档，两者每帧都只移动同一段距离。
+function followDrawing(
+  bounds: Bounds,
+  scene: HTMLElement,
+  layer: HTMLElement,
+  signal: AbortSignal,
+  stop: () => void,
+) {
+  const { viewport, top, bottom, limit } = bounds;
+  const height = bottom - top;
+  const start = viewport.scrollTop;
+  const left = viewport.scrollLeft;
+  let expected = start;
+  let destination = start;
+  let last = performance.now();
+  const agents = Array.from(
+    layer.querySelectorAll<HTMLElement>(".cc-agent"),
+    (element) => ({
+      element,
+      tag: element.querySelector<HTMLElement>(".cc-tag"),
+    }),
+  );
+  for (const { tag } of agents) {
+    if (tag) {
+      tag.style.maxWidth = `${
+        Math.min(235, bounds.right - bounds.left - 12)
+      }px`;
+    }
+  }
+  // 大卡片先画边框、再写内部文字。用下一处尚未开画的起点约束滚动，
+  // 防止跨屏外框的右下角把整页直接带到底部。
+  const pending = Array.from(
+    layer.querySelectorAll<HTMLElement>(".cc-draw"),
+    (box) => ({
+      box,
+      y: box.getBoundingClientRect().top - top + start,
+    }),
+  ).sort((a, b) => a.y - b.y);
+  let next = 0;
+
+  // scroll 异步派发，不能用仅在 scrollTo 调用期间有效的标志。
+  function movedByUser() {
+    return Math.abs(viewport.scrollTop - expected) > 1 ||
+      viewport.scrollLeft !== left;
+  }
+  document.addEventListener("scroll", (event) => {
+    const target = event.target === document
+      ? document.scrollingElement
+      : event.target;
+    if (target !== viewport || movedByUser()) stop();
+  }, { signal, passive: true, capture: true });
+
+  return () => {
+    if (signal.aborted) return;
+    if (movedByUser()) {
+      stop();
+      return;
+    }
+    let highest = Infinity;
+    let lowest = 0;
+    const labels = [];
+    for (const { element, tag } of agents) {
+      if (element.style.visibility === "hidden") continue;
+      const rect = element.getBoundingClientRect();
+      const y = rect.top - top;
+      // 窄屏边缘优先把标签放到另一侧。读完所有坐标后再写样式。
+      if (tag) {
+        const width = tag.offsetWidth;
+        const space = bounds.right - rect.left - width - 6;
+        const x = space >= 14
+          ? 14
+          : Math.max(bounds.left + 6 - rect.left, -width - 14);
+        labels.push({ tag, x, y: y > height - 44 ? -32 : 18 });
+      }
+      if (tag?.getAttribute("data-action")?.startsWith("done")) continue;
+      highest = Math.min(highest, y);
+      lowest = Math.max(lowest, y);
+    }
+    for (const { tag, x, y } of labels) {
+      tag.style.left = `${x}px`;
+      tag.style.top = `${y}px`;
+    }
+    if (!followScroll || expected >= limit) return;
+    // 尽量保留上方正在绘制的光标。相距超过一屏时单向下滚，避免反复跳动。
+    if (lowest > height * 0.82) {
+      const preferred = Math.min(lowest - height * 0.63, highest - 24);
+      const shift = Math.max(preferred, lowest - height * 0.91);
+      while (
+        next < pending.length && parseFloat(pending[next].box.style.width) > 0
+      ) {
+        next++;
+      }
+      const ahead = next < pending.length
+        ? pending[next].y - height * 0.24
+        : limit;
+      destination = Math.max(
+        destination,
+        Math.min(limit, ahead, expected + shift),
+      );
+    }
+    const now = performance.now();
+    const elapsed = Math.min(now - last, 50);
+    last = now;
+    const gap = destination - expected;
+    if (gap < 1) return;
+    const step = Math.max(1, gap * (1 - Math.exp(-elapsed / 95)));
+    viewport.scrollTo({ top: expected + step, behavior: "instant" });
+    expected = viewport.scrollTop;
+    scene.style.transform = `translateY(${start - expected}px)`;
+  };
+}
+
+function startCrew(current: Plan, stop: () => void) {
+  const latest = readRegions();
+  if (!latest || latest.view !== current.view) return;
+  const bounds = scrollBounds(latest.viewport);
+  const pieces = document.createElement("div");
+  Object.assign(pieces.style, { position: "absolute", inset: "0" });
+
+  // 先一起解除遮罩并读取布局，再一次性挂载副本，避免反复触发布局计算。
+  for (const element of current.masks.keys()) removeMask(current, element);
+  for (const { id, revision, element } of current.targets) {
+    const region = latest.regions.get(id);
+    if (region?.element !== element || region.revision !== revision) continue;
+    const copy = copyRegion(element, bounds);
+    if (!copy) continue;
+    pieces.append(copy);
+    current.masks.set(element, element.getAttribute(maskAttribute));
+  }
+  if (!pieces.childElementCount) return;
+  for (const element of current.masks.keys()) {
+    element.setAttribute(maskAttribute, current.id);
+  }
+
+  const overlay = document.createElement("div");
+  current.overlay = overlay;
+  overlay.inert = true;
+  overlay.setAttribute("aria-hidden", "true");
+  Object.assign(overlay.style, {
+    position: "fixed",
+    inset: "0",
+    overflow: "hidden",
+    pointerEvents: "none",
+    zIndex: String(crewOptions.zIndex),
+    clipPath: `inset(${bounds.top}px ${innerWidth - bounds.right}px ${
+      innerHeight - bounds.bottom
+    }px ${bounds.left}px)`,
+  });
+  const scene = document.createElement("div");
+  Object.assign(scene.style, { position: "absolute", inset: "0" });
+  scene.append(pieces);
+  overlay.append(scene);
+  document.body.append(overlay);
+
+  const existing = new Set(document.body.children);
+  const existingStyle = document.getElementById(crewStyleId);
+  let follow: (() => void) | undefined;
+  try {
+    current.crew = assemble(pieces, {
+      ...crewOptions,
+      onProgress(progress) {
+        if (progress < 1) follow?.();
+      },
+    });
+  } finally {
+    // 库可能在返回控制器前抛错。只接管本次调用创建的浮层和样式。
+    if (!existingStyle) {
+      current.crewStyle = document.getElementById(crewStyleId);
+    }
+    for (const layer of Array.from(document.body.children)) {
+      if (existing.has(layer) || !layer.classList.contains(crewClass)) continue;
+      if (!current.crew || !(layer instanceof HTMLElement)) {
+        layer.remove();
+        continue;
+      }
+      const origin = layer.getBoundingClientRect();
+      scene.append(layer);
+      Object.assign(layer.style, {
+        top: `${origin.top}px`,
+        left: `${origin.left}px`,
+        overflow: "visible",
+      });
+      follow = followDrawing(
+        bounds,
+        scene,
+        layer,
+        current.controller.signal,
+        stop,
+      );
+    }
+  }
+  return current.crew;
+}
+
+/** 开发预览专属的客户端。端口关闭时由运行时负责释放。 */
+export function createPreviewAnimator(postMessage: Send) {
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let plan: Plan | undefined;
+  let closed = false;
+  let rendered = false;
+  let acceptedPlan = false;
+
+  function send(data: Record<string, unknown>) {
+    if (!closed) postMessage({ protocolVersion: 1, ...data });
+  }
+
+  function end(status?: Status) {
+    const current = plan;
+    if (!current) return;
+    plan = undefined;
+    current.controller.abort();
+    clearTimeout(current.timer);
+    try {
+      current.crew?.destroy();
+    } finally {
+      current.overlay?.remove();
+      current.crewStyle?.remove();
+      for (const element of current.masks.keys()) removeMask(current, element);
+      current.style?.remove();
+    }
+    if (status && !closed) {
+      send({ kind: "preview:finished", planId: current.id, status });
+    }
+  }
+
+  function describe(requestId: string) {
+    const current = readRegions();
+    const response = { kind: "preview:manifest", requestId };
+    if (!current) {
+      send(response);
+      return;
+    }
+    const regions = [...current.regions.values()].map(({ id, revision }) => ({
+      id,
+      revision,
+    }));
+    send({ ...response, view: current.view, regions });
+  }
+
+  function prepare(planId: string, message: Record<string, unknown>) {
+    const reply = (targetIds: string[]) =>
+      send({ kind: "preview:prepared", planId, targetIds });
+    if (plan?.id === planId) {
+      reply(plan.targets.map(({ id }) => id));
+      return;
+    }
+    if (acceptedPlan) {
+      reply([]);
+      return;
+    }
+
+    const requested = message.targets;
+    if (
+      !Array.isArray(requested) || requested.length > maxRegions ||
+      document.hidden || reducedMotion.matches
+    ) {
+      reply([]);
+      return;
+    }
+    const available = readRegions();
+    if (!available || available.view !== message.view) {
+      reply([]);
+      return;
+    }
+
+    const revisions = new Map<string, number>();
+    for (const item of requested) {
+      if (
+        typeof item !== "object" || item === null ||
+        !validIdentifier(item.id) ||
+        !validRevision(item.revision) ||
+        (item.effect !== "reveal" && item.effect !== "highlight") ||
+        revisions.has(item.id)
+      ) {
+        reply([]);
+        return;
+      }
+      revisions.set(item.id, item.revision);
+    }
+
+    const bounds = scrollBounds(available.viewport);
+    const targets: Target[] = [];
+    for (const region of available.regions.values()) {
+      if (revisions.get(region.id) !== region.revision) continue;
+      if (!drawableRect(region.element, bounds) || !canCopy(region.element)) {
+        continue;
+      }
+      targets.push(region);
+    }
+    if (targets.length === 0) {
+      reply([]);
+      return;
+    }
+
+    const current: Plan = {
+      id: planId,
+      view: available.view,
+      targets,
+      controller: new AbortController(),
+      masks: new Map(),
+      playing: false,
+    };
+    plan = current;
+    try {
+      for (const target of targets) {
+        current.masks.set(
+          target.element,
+          target.element.getAttribute(maskAttribute),
+        );
+        target.element.setAttribute(maskAttribute, planId);
+      }
+      const style = document.createElement("style");
+      current.style = style;
+      // 透明遮罩保留原控件的命中测试，首次点击即可中断动画并操作应用。
+      style.textContent =
+        `[${maskAttribute}="${planId}"] { opacity: 0 !important; transition: none !important }`;
+      document.head.append(style);
+      const { signal } = current.controller;
+      reducedMotion.addEventListener("change", () => {
+        if (reducedMotion.matches) end("cancelled");
+      }, { signal });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) end("cancelled");
+      }, { signal });
+      globalThis.addEventListener("pagehide", () => end("cancelled"), {
+        signal,
+      });
+      current.timer = setTimeout(() => end("skipped"), prepareTimeoutMs);
+    } catch {
+      end();
+      reply([]);
+      return;
+    }
+    acceptedPlan = true;
+    reply(targets.map(({ id }) => id));
+  }
+
+  function play(current: Plan) {
+    if (current.playing) return;
+    if (document.hidden || reducedMotion.matches) {
+      end("skipped");
+      return;
+    }
+    current.playing = true;
+    clearTimeout(current.timer);
+    current.timer = setTimeout(() => end("cancelled"), playTimeoutMs);
+    const { signal } = current.controller;
+    const stop = () => end("cancelled");
+    for (
+      const event of ["resize", "pointerdown", "keydown", "focusin"]
+    ) {
+      globalThis.addEventListener(event, stop, {
+        signal,
+        passive: true,
+        capture: true,
+      });
+    }
+    try {
+      const crew = startCrew(current, stop);
+      if (!crew) {
+        end("skipped");
+        return;
+      }
+      // 清单仅在播放前读取一次。目标被替换、删除或进入其他版本时撤去过期副本。
+      const observer = new MutationObserver((records) => {
+        if (
+          records.every((record) => current.overlay?.contains(record.target))
+        ) return;
+        for (const { id, revision, element } of current.targets) {
+          if (!current.masks.has(element)) continue;
+          const root = element.closest(`[${viewAttribute}]`);
+          if (
+            !element.isConnected ||
+            element.getAttribute(regionAttribute) !== id ||
+            element.getAttribute(revisionAttribute) !== String(revision) ||
+            root?.getAttribute(viewAttribute) !== current.view
+          ) {
+            stop();
+            return;
+          }
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributeFilter: [viewAttribute, regionAttribute, revisionAttribute],
+      });
+      signal.addEventListener("abort", () => observer.disconnect(), {
+        once: true,
+      });
+      void crew.finished.then(() => {
+        if (!signal.aborted) end("completed");
+      });
+    } catch {
+      end("skipped");
+    }
+  }
+
+  return {
+    markRendered() {
+      if (rendered || closed) return;
+      rendered = true;
+      send({ kind: "preview:hello", animationVersion: 1 });
+    },
+    receive(message: Record<string, unknown>): boolean {
+      if (!rendered || closed || typeof message.kind !== "string") return false;
+      if (message.kind === "preview:describe") {
+        if (validIdentifier(message.requestId)) describe(message.requestId);
+        return true;
+      }
+      switch (message.kind) {
+        case "preview:prepare":
+          if (validIdentifier(message.planId)) prepare(message.planId, message);
+          return true;
+        case "preview:play":
+          if (plan && message.planId === plan.id) play(plan);
+          return true;
+        case "preview:cancel":
+          if (plan && message.planId === plan.id) end("cancelled");
+          return true;
+      }
+      return false;
+    },
+    close() {
+      closed = true;
+      end();
+    },
+  };
+}
+</script>
+<script type="text/plain" id="playerSource">
+import { assemble } from "@bokijonovm/cursorcrew";
+
+const viewAttribute = "data-agentos-preview-view";
+const regionAttribute = "data-agentos-preview-id";
+const revisionAttribute = "data-agentos-preview-revision";
+const maskAttribute = "data-agentos-preview-masked";
+const identifier = /^[A-Za-z0-9_.-]{1,64}$/;
+const maxRegions = 64;
+// 每轮参与动画的可见区块上限。Console 最多接受 64 个区域。
+const maxTargets = 100;
+// SDK 回复准备完成后等待播放指令的时限。
+const prepareTimeoutMs = 60000;
+// 整轮播放上限，包含错峰启动的等待时间。
+const playTimeoutMs = 60000;
+// 每个区块的揭示或高亮时长。
+const targetDurationMs = 1000;
+// 空闲光标接手下一个区块，只有首次启动受间隔限制。
+const cursorCount = 4;
+const staggerMs = 150;
+const colors = [
+  "#6558e8",
+  "#07998d",
+  "#e4741f",
+  "#d74085",
+  "#2873df",
+  "#82921c",
+  "#b749da",
+  "#cb4747",
+];
+const crewClass = "cc-layer";
+const crewStyleId = "cursorcrew-css";
+const crewStyles = ["visibility", "opacity", "clip-path", "-webkit-clip-path"];
+
+interface Region {
+  id: string;
+  revision: number;
+}
+
+interface Target extends Region {
+  effect: "reveal" | "highlight";
+  element: HTMLElement;
+}
+
+interface Plan {
+  id: string;
+  view: string;
+  targets: Target[];
+  controller: AbortController;
+  masks: Map<HTMLElement, string | null>;
+  style?: HTMLStyleElement;
+  timer?: ReturnType<typeof setTimeout>;
+  staggerTimer?: ReturnType<typeof setTimeout>;
+  stopEffects: Set<() => void>;
+  crewStyle?: HTMLElement | null;
+  playing: boolean;
+}
+
+type Status = "completed" | "skipped" | "cancelled";
+type Send = (data: Record<string, unknown>) => void;
+
+function validIdentifier(value: unknown): value is string {
+  return typeof value === "string" && identifier.test(value);
+}
+
+function validRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function readRegions() {
+  const views = document.querySelectorAll(`[${viewAttribute}]`);
+  if (views.length !== 1) return;
+
+  const root = views[0];
+  const view = root.getAttribute(viewAttribute);
+  if (!validIdentifier(view)) return;
+
+  const elements = root.querySelectorAll(`[${regionAttribute}]`);
+  if (elements.length > maxRegions || root.hasAttribute(regionAttribute)) {
+    return;
+  }
+
+  const regions = new Map<string, Region & { element: HTMLElement }>();
+  for (const element of elements) {
+    if (
+      !(element instanceof HTMLElement) || element.parentElement?.closest(
+        `[${regionAttribute}]`,
+      )
+    ) return;
+
+    const id = element.getAttribute(regionAttribute);
+    const rawRevision = element.getAttribute(revisionAttribute);
+    if (
+      !validIdentifier(id) || !rawRevision ||
+      !/^[1-9]\d{0,15}$/.test(rawRevision)
+    ) return;
+
+    const revision = Number(rawRevision);
+    if (!validRevision(revision) || regions.has(id)) return;
+    regions.set(id, { id, revision, element });
+  }
+  return { view, regions };
+}
+
+function viewportRect(element: HTMLElement) {
+  if (!element.isConnected) return;
+  const style = getComputedStyle(element);
+  if (style.visibility !== "visible" || Number(style.opacity) === 0) return;
+  // 关闭的详情、滚动容器和被隐藏的祖先仍可能给后代留下布局矩形。
+  if (
+    typeof element.checkVisibility === "function" &&
+    !element.checkVisibility({
+      opacityProperty: true,
+      visibilityProperty: true,
+    })
+  ) return;
+  const rect = element.getBoundingClientRect();
+  let { top, right, bottom, left } = rect;
+  for (
+    let parent = element.parentElement;
+    parent && parent !== document.body;
+    parent = parent.parentElement
+  ) {
+    const parentStyle = getComputedStyle(parent);
+    if (
+      parentStyle.overflowX === "visible" && parentStyle.overflowY === "visible"
+    ) continue;
+    const edge = parent.getBoundingClientRect();
+    if (parentStyle.overflowX !== "visible") {
+      left = Math.max(left, edge.left);
+      right = Math.min(right, edge.right);
+    }
+    if (parentStyle.overflowY !== "visible") {
+      top = Math.max(top, edge.top);
+      bottom = Math.min(bottom, edge.bottom);
+    }
+  }
+  const x = Math.max(0, left);
+  const y = Math.max(0, top);
+  const width = Math.min(innerWidth, right) - x;
+  const height = Math.min(innerHeight, bottom) - y;
+  if (width < 2 || height < 2) return;
+  return { x, y, width, height };
+}
+
+function restoreAttribute(
+  element: Element,
+  name: string,
+  original: string | null,
+) {
+  if (original === null) element.removeAttribute(name);
+  else element.setAttribute(name, original);
+}
+
+function removeMask(plan: Plan, element: HTMLElement) {
+  if (!plan.masks.has(element)) return;
+  restoreAttribute(element, maskAttribute, plan.masks.get(element) ?? null);
+  plan.masks.delete(element);
+}
+
+function reveal(plan: Plan, element: HTMLElement, accent: string) {
+  const previousMode = element.getAttribute("data-assemble");
+  const previousPending = element.getAttribute("data-assemble-pending");
+  const existingLayers = new Set(
+    document.body.getElementsByClassName(crewClass),
+  );
+  const existingStyle = document.getElementById(crewStyleId);
+  const hadInlineStyles = element.hasAttribute("style");
+  const existingProperties = crewStyles.map((property) => ({
+    property,
+    value: element.style.getPropertyValue(property),
+    priority: element.style.getPropertyPriority(property),
+  }));
+  const restore = () => {
+    restoreAttribute(element, "data-assemble", previousMode);
+    restoreAttribute(element, "data-assemble-pending", previousPending);
+  };
+
+  element.setAttribute("data-assemble", "block");
+  try {
+    const agents = [{ name: "Agent", color: accent }];
+    const crew = assemble(element, {
+      agents,
+      duration: targetDurationMs / 1000,
+      cleanup: true,
+      labels: false,
+      actions: false,
+    });
+    return {
+      finished: crew.finished,
+      stop: () => {
+        crew.destroy();
+        restore();
+      },
+    };
+  } catch (error) {
+    // 上游在返回控制器前会改变根节点的可见性并插入浮层。
+    for (const { property, value, priority } of existingProperties) {
+      element.style.setProperty(property, value, priority);
+    }
+    if (!hadInlineStyles && !element.getAttribute("style")) {
+      element.removeAttribute("style");
+    }
+    for (
+      const layer of Array.from(document.body.getElementsByClassName(crewClass))
+    ) {
+      if (!existingLayers.has(layer)) layer.remove();
+    }
+    restore();
+    throw error;
+  } finally {
+    // 多个区块共享同一份样式，只在整轮结束时移除本轮创建的节点。
+    if (!existingStyle) plan.crewStyle = document.getElementById(crewStyleId);
+  }
+}
+
+function highlight(rect: NonNullable<ReturnType<typeof viewportRect>>, accent: string) {
+  const layer = document.createElement("div");
+  layer.setAttribute("aria-hidden", "true");
+  Object.assign(layer.style, {
+    position: "fixed",
+    pointerEvents: "none",
+    zIndex: "2147483000",
+    boxSizing: "border-box",
+    left: `${rect.x}px`,
+    top: `${rect.y}px`,
+    width: `${rect.width}px`,
+    height: `${rect.height}px`,
+    outline: `2px solid ${accent}`,
+    borderRadius: "4px",
+  });
+  const cursor = document.createElement("div");
+  Object.assign(cursor.style, {
+    position: "absolute",
+    left: "min(12px, 50%)",
+    top: "min(8px, 50%)",
+    width: "15px",
+    height: "20px",
+    backgroundColor: accent,
+    clipPath: "polygon(0 0, 100% 56%, 53% 60%, 69% 92%, 48% 100%, 31% 66%, 0 89%)",
+  });
+  layer.append(cursor);
+  document.body.append(layer);
+
+  const options = { duration: targetDurationMs, easing: "ease-out" };
+  try {
+    const frame = layer.animate([{ opacity: 0 }, { opacity: 1, offset: 0.28 }, {
+      opacity: 0,
+    }], options);
+    const pointer = cursor.animate(
+      [{ transform: "translate(-8px, -8px)" }, {
+        transform: "translate(0, 0)",
+      }],
+      options,
+    );
+    return {
+      finished: Promise.allSettled([frame.finished, pointer.finished]),
+      stop: () => {
+        frame.cancel();
+        pointer.cancel();
+        layer.remove();
+      },
+    };
+  } catch (error) {
+    layer.remove();
+    throw error;
+  }
+}
+
+/** 开发预览专属的客户端。端口关闭时由运行时负责释放。 */
+export function createPreviewAnimator(postMessage: Send) {
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let plan: Plan | undefined;
+  let closed = false;
+  let rendered = false;
+  let acceptedPlan = false;
+
+  function send(data: Record<string, unknown>) {
+    if (!closed) postMessage({ protocolVersion: 1, ...data });
+  }
+
+  function end(status?: Status) {
+    const current = plan;
+    if (!current) return;
+    plan = undefined;
+    current.controller.abort();
+    clearTimeout(current.timer);
+    clearTimeout(current.staggerTimer);
+    for (const stop of current.stopEffects) stop();
+    current.stopEffects.clear();
+    current.crewStyle?.remove();
+    for (const element of current.masks.keys()) removeMask(current, element);
+    current.style?.remove();
+    if (status && !closed) {
+      send({ kind: "preview:finished", planId: current.id, status });
+    }
+  }
+
+  function describe(requestId: string) {
+    const current = readRegions();
+    const response = { kind: "preview:manifest", requestId };
+    if (!current) {
+      send(response);
+      return;
+    }
+    const regions = [...current.regions.values()].map(({ id, revision }) => ({
+      id,
+      revision,
+    }));
+    send({ ...response, view: current.view, regions });
+  }
+
+  function prepare(planId: string, message: Record<string, unknown>) {
+    const reply = (targetIds: string[]) => send({ kind: "preview:prepared", planId, targetIds });
+    if (plan?.id === planId) {
+      reply(plan.targets.map(({ id }) => id));
+      return;
+    }
+    if (acceptedPlan) {
+      reply([]);
+      return;
+    }
+
+    const requested = message.targets;
+    if (
+      !Array.isArray(requested) || requested.length > maxRegions ||
+      document.hidden || reducedMotion.matches
+    ) {
+      reply([]);
+      return;
+    }
+    const available = readRegions();
+    if (!available || available.view !== message.view) {
+      reply([]);
+      return;
+    }
+
+    const effects = new Map<string, Pick<Target, "revision" | "effect">>();
+    for (const item of requested) {
+      if (
+        typeof item !== "object" || item === null ||
+        !validIdentifier(item.id) ||
+        !validRevision(item.revision) ||
+        (item.effect !== "reveal" && item.effect !== "highlight") ||
+        effects.has(item.id)
+      ) {
+        reply([]);
+        return;
+      }
+      effects.set(item.id, { revision: item.revision, effect: item.effect });
+    }
+
+    const targets: Target[] = [];
+    for (const region of available.regions.values()) {
+      const effect = effects.get(region.id);
+      if (
+        effect?.revision !== region.revision || !viewportRect(region.element)
+      ) continue;
+      targets.push({ ...region, effect: effect.effect });
+      if (targets.length === maxTargets) break;
+    }
+    if (targets.length === 0) {
+      reply([]);
+      return;
+    }
+
+    const current: Plan = {
+      id: planId,
+      view: available.view,
+      targets,
+      controller: new AbortController(),
+      masks: new Map(),
+      stopEffects: new Set(),
+      playing: false,
+    };
+    plan = current;
+    try {
+      for (const target of targets) {
+        if (target.effect !== "reveal") continue;
+        current.masks.set(
+          target.element,
+          target.element.getAttribute(maskAttribute),
+        );
+        target.element.setAttribute(maskAttribute, planId);
+      }
+      if (current.masks.size > 0) {
+        const style = document.createElement("style");
+        current.style = style;
+        style.textContent =
+          `[${maskAttribute}="${planId}"] { opacity: 0 !important; visibility: hidden !important }`;
+        document.head.append(style);
+      }
+      const { signal } = current.controller;
+      reducedMotion.addEventListener("change", () => {
+        if (reducedMotion.matches) end("cancelled");
+      }, { signal });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) end("cancelled");
+      }, { signal });
+      globalThis.addEventListener("pagehide", () => end("cancelled"), {
+        signal,
+      });
+      current.timer = setTimeout(() => end("skipped"), prepareTimeoutMs);
+    } catch {
+      end();
+      reply([]);
+      return;
+    }
+    acceptedPlan = true;
+    reply(targets.map(({ id }) => id));
+  }
+
+  function play(current: Plan) {
+    if (current.playing) return;
+    if (document.hidden || reducedMotion.matches) {
+      end("skipped");
+      return;
+    }
+    current.playing = true;
+    clearTimeout(current.timer);
+    current.timer = setTimeout(() => end("cancelled"), playTimeoutMs);
+    const { signal } = current.controller;
+    const stop = () => end("cancelled");
+    for (
+      const event of ["resize", "scroll", "pointerdown", "keydown", "focusin"]
+    ) {
+      globalThis.addEventListener(event, stop, {
+        signal,
+        passive: true,
+        capture: true,
+      });
+    }
+    let nextTarget = 0;
+    let shown = false;
+    async function runCursor(accent: string) {
+      try {
+        while (!signal.aborted && nextTarget < current.targets.length) {
+          // 在第一个 await 前领取区块，防止多个光标重复播放同一项。
+          const target = current.targets[nextTarget++];
+          removeMask(current, target.element);
+          const latest = readRegions();
+          const registered = latest?.regions.get(target.id);
+          if (
+            latest?.view !== current.view ||
+            registered?.element !== target.element ||
+            registered.revision !== target.revision
+          ) continue;
+          const rect = viewportRect(target.element);
+          if (!rect) continue;
+          const effect = target.effect === "reveal"
+            ? reveal(current, target.element, accent)
+            : highlight(rect, accent);
+          current.stopEffects.add(effect.stop);
+          await effect.finished;
+          if (signal.aborted) return;
+          current.stopEffects.delete(effect.stop);
+          effect.stop();
+          shown = true;
+        }
+        if (!signal.aborted && current.stopEffects.size === 0) {
+          end(shown ? "completed" : "skipped");
+        }
+      } catch {
+        if (!signal.aborted) end("skipped");
+      }
+    }
+
+    // 只保留一个待启动的定时器。已启动的光标可能提前取完所有区块。
+    function startCursor(index: number) {
+      if (signal.aborted || nextTarget >= current.targets.length) return;
+      void runCursor(colors[index % colors.length]);
+      if (signal.aborted || index + 1 >= cursorCount || nextTarget >= current.targets.length) {
+        return;
+      }
+      if (staggerMs > 0) {
+        current.staggerTimer = setTimeout(() => startCursor(index + 1), staggerMs);
+      } else {
+        startCursor(index + 1);
+      }
+    }
+    startCursor(0);
+  }
+
+  return {
+    markRendered() {
+      if (rendered || closed) return;
+      rendered = true;
+      send({ kind: "preview:hello", animationVersion: 1 });
+    },
+    receive(message: Record<string, unknown>): boolean {
+      if (!rendered || closed || typeof message.kind !== "string") return false;
+      if (message.kind === "preview:describe") {
+        if (validIdentifier(message.requestId)) describe(message.requestId);
+        return true;
+      }
+      switch (message.kind) {
+        case "preview:prepare":
+          if (validIdentifier(message.planId)) prepare(message.planId, message);
+          return true;
+        case "preview:play":
+          if (plan && message.planId === plan.id) play(plan);
+          return true;
+        case "preview:cancel":
+          if (plan && message.planId === plan.id) end("cancelled");
+          return true;
+      }
+      return false;
+    },
+    close() {
+      closed = true;
+      end();
+    },
+  };
+}
+</script>
+<script>
+"use strict";
+// Console 端复用当前工作区的清单比较、消息通道和准备流程。
+const regionLimit = 64;
+const identifier = /^[A-Za-z0-9._-]{1,64}$/;
+function readPreviewManifest(value) {
+    const { view, regions } = value;
+    if (typeof view !== "string" ||
+        !identifier.test(view) ||
+        !Array.isArray(regions) ||
+        regions.length > regionLimit)
+        return;
+    const ids = new Set();
+    const validated = [];
+    for (const region of regions) {
+        if (!region || typeof region !== "object" || Array.isArray(region))
+            return;
+        const { id, revision } = region;
+        if (typeof id !== "string" ||
+            !identifier.test(id) ||
+            ids.has(id) ||
+            !Number.isSafeInteger(revision) ||
+            revision < 1)
+            return;
+        ids.add(id);
+        validated.push({ id, revision });
+    }
+    return { view, regions: validated };
+}
+function comparePreviewManifests(previous, next) {
+    if (previous.view !== next.view)
+        return [];
+    const revisions = new Map(previous.regions.map(({ id, revision }) => [id, revision]));
+    const targets = [];
+    for (const { id, revision } of next.regions) {
+        const before = revisions.get(id);
+        if (before === revision)
+            continue;
+        targets.push({
+            id,
+            revision,
+            effect: before === undefined ? "reveal" : "highlight",
+        });
+    }
+    return targets;
+}
+class ApplicationPreviewChannel {
+    lifetime = new AbortController();
+    hello = new EventTarget();
+    pending = new Map();
+    send;
+    finished;
+    preparedId;
+    supported = false;
+    constructor(send, finished) {
+        this.send = send;
+        this.finished = finished;
+    }
+    receive(data) {
+        if (this.lifetime.signal.aborted)
+            return;
+        if (data.kind === "preview:hello" && data.animationVersion === 1) {
+            this.supported = true;
+            this.hello.dispatchEvent(new Event("supported"));
+            return;
+        }
+        if (!this.supported)
+            return;
+        if (data.kind === "preview:manifest" || data.kind === "preview:prepared") {
+            const id = data.kind === "preview:manifest" ? data.requestId : data.planId;
+            if (typeof id !== "string")
+                return;
+            const request = this.pending.get(id);
+            if (request?.kind === data.kind)
+                request.finish(data);
+            return;
+        }
+        if (data.kind === "preview:finished" &&
+            this.preparedId &&
+            data.planId === this.preparedId &&
+            (data.status === "completed" ||
+                data.status === "cancelled" ||
+                data.status === "skipped")) {
+            this.preparedId = undefined;
+            this.finished?.(data.planId);
+        }
+    }
+    async describe(signal) {
+        const requestSignal = AbortSignal.any([signal, this.lifetime.signal]);
+        if (requestSignal.aborted)
+            return;
+        if (!this.supported) {
+            await new Promise((resolve) => {
+                const finish = () => {
+                    this.hello.removeEventListener("supported", finish);
+                    requestSignal.removeEventListener("abort", finish);
+                    resolve();
+                };
+                this.hello.addEventListener("supported", finish);
+                requestSignal.addEventListener("abort", finish);
+            });
+        }
+        if (requestSignal.aborted)
+            return;
+        const requestId = crypto.randomUUID();
+        const message = { kind: "preview:describe", requestId };
+        const reply = await this.request("preview:manifest", requestId, message, requestSignal);
+        if (reply && !requestSignal.aborted)
+            return readPreviewManifest(reply);
+    }
+    async prepare(planId, view, targets, signal) {
+        const requestSignal = AbortSignal.any([signal, this.lifetime.signal]);
+        const message = { kind: "preview:prepare", planId, view, targets };
+        const reply = await this.request("preview:prepared", planId, message, requestSignal);
+        const targetIds = reply?.targetIds;
+        if (requestSignal.aborted ||
+            !Array.isArray(targetIds) ||
+            !targetIds.length ||
+            targetIds.length > regionLimit)
+            return false;
+        const requested = new Set(targets.map(({ id }) => id));
+        for (const id of targetIds) {
+            if (!requested.delete(id))
+                return false;
+        }
+        this.preparedId = planId;
+        return true;
+    }
+    play(planId) {
+        return (this.preparedId === planId && this.post({ kind: "preview:play", planId }));
+    }
+    cancel(planId) {
+        if (this.preparedId === planId)
+            this.preparedId = undefined;
+        this.pending.get(planId)?.finish();
+        this.post({ kind: "preview:cancel", planId });
+    }
+    close() {
+        this.supported = false;
+        this.preparedId = undefined;
+        this.lifetime.abort();
+    }
+    post(message) {
+        if (!this.supported || this.lifetime.signal.aborted)
+            return false;
+        try {
+            this.send(message);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    }
+    request(kind, id, message, signal) {
+        if (signal.aborted || !this.supported || this.pending.has(id))
+            return Promise.resolve(undefined);
+        return new Promise((resolve) => {
+            const abort = () => finish();
+            const finish = (reply) => {
+                signal.removeEventListener("abort", abort);
+                this.pending.delete(id);
+                resolve(reply);
+            };
+            this.pending.set(id, { kind, finish });
+            signal.addEventListener("abort", abort);
+            if (!this.post(message))
+                finish();
+        });
+    }
+}
+const preparationTimeoutMs = 150;
+function cancelPreviewAnimation(frame) {
+    const animation = frame.animation;
+    if (!animation)
+        return;
+    frame.animation = undefined;
+    animation.controller.abort();
+    if (animation.planId)
+        frame.host?.preview.cancel(animation.planId);
+}
+async function preparePreviewAnimation(previous, frame) {
+    const from = previous.bootstrap.identity;
+    const to = frame.bootstrap.identity;
+    const before = previous.host?.preview;
+    const after = frame.host?.preview;
+    if (!before?.supported ||
+        !after ||
+        from.mode !== "development" ||
+        to.mode !== "development" ||
+        from.applicationId !== to.applicationId ||
+        from.applicationVersionId !== to.applicationVersionId ||
+        from.sessionId !== to.sessionId ||
+        from.buildId === to.buildId ||
+        from.editSequence >= to.editSequence)
+        return;
+    const animation = {
+        controller: new AbortController(),
+    };
+    frame.animation = animation;
+    let prepared = false;
+    try {
+        const signal = AbortSignal.any([
+            animation.controller.signal,
+            AbortSignal.timeout(preparationTimeoutMs),
+        ]);
+        const [current, next] = await Promise.all([
+            before.describe(signal),
+            after.describe(signal),
+        ]);
+        if (!current ||
+            !next ||
+            signal.aborted ||
+            previous.host?.preview !== before)
+            return;
+        const targets = comparePreviewManifests(current, next);
+        if (!targets.length)
+            return;
+        animation.planId = crypto.randomUUID();
+        prepared = await after.prepare(animation.planId, next.view, targets, signal);
+    }
+    catch {
+        return;
+    }
+    finally {
+        if (!prepared && frame.animation === animation)
+            cancelPreviewAnimation(frame);
+    }
+}
+</script>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const form = $("form");
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  const fields = [
+    ["cursorCount", "光标数量", "个", 1, 64, 2],
+    ["staggerMs", "启动间隔", "ms", 0, 2000, 2],
+    ["maxTargets", "区块数量上限", "个", 1, 100, 2],
+    ["prepareTimeoutMs", "准备后等待上限", "ms", 0, 60000, 3],
+    ["playTimeoutMs", "整轮播放上限", "ms", 0, 60000, 3],
+    ["targetDurationMs", "单个区块时长", "ms", 1, 5000, 2],
+  ];
+  // 按上面的字段顺序赋值。最后一项是模拟确认延迟，不导出到 SDK。
+  const presets = {
+    multi:    [4, 150, 100, 60000, 60000, 1000, 120],
+    sync:     [4,   0, 100, 60000, 60000, 1000, 120],
+    console:  [4, 150,   4, 60000, 60000, 1000, 120],
+    current:  [1,   0, 100, 60000, 60000, 1000, 120],
+    baseline: [1,   0,   4,  2000,  5000,  500, 120],
+    old:      [1,   0,   4,  1500,  1600,  350, 120],
+    few:      [1,   0,   2,  2000,  5000,  800, 120],
+    wait:     [4, 150,   4,   300,  5000,  800, 900],
+    cut:      [2, 150,   4,  2000,  1400,  800, 120],
+  };
+  const effectLabels = { highlight: "修改高亮", reveal: "新增揭示" };
+  let screen = $("screen"), active, items, toastTimer;
+  let mode = "sdk", effect = "mixed";
+
+  function settings() {
+    return Object.fromEntries(fields.map(([key]) => [key, $(key).valueAsNumber]));
+  }
+
+  function syncSlider([key, , unit, min, max, power], dragging = false) {
+    const slider = $(key + "Range");
+    const value = $(key).valueAsNumber;
+    if (!Number.isFinite(value)) return;
+    const fraction = Math.max(0, Math.min(1, (value - min) / (max - min)));
+    // 滑块按键可以逐步跨过相同的取整值，避免被吸回原刻度。
+    if (!dragging) slider.value = Math.round(1000 * fraction ** (1 / power));
+    slider.style.setProperty("--pct", slider.value / 10 + "%");
+    slider.setAttribute("aria-valuetext", value + " " + unit);
+  }
+
+  function buildFields() {
+    for (const data of fields) {
+      const [key, title, unit, min, max, power] = data;
+      const field = document.createElement("div");
+      field.className = "field";
+      field.innerHTML = `
+        <div class="spread">
+          <div><label for="${key}">${title}</label><code>${key}</code></div>
+          <div class="number"><input type="number" id="${key}" min="${min}" max="${unit === "个" ? max : 300000}" required>${unit}</div>
+        </div>
+        <input type="range" id="${key}Range" min="0" max="1000" aria-label="${title}滑块">`;
+      $("fields").append(field);
+      $(key).addEventListener("input", () => syncSlider(data));
+      // 在常用的短时长范围内保留更多拖动精度，任意整数可以直接键入。
+      $(key + "Range").addEventListener("input", event => {
+        const raw = min + (max - min) * (Number(event.target.value) / 1000) ** power;
+        let step = 1;
+        if (unit === "ms" && raw > 100) step = raw < 2000 ? 10 : raw < 10000 ? 50 : 500;
+        $(key).value = Math.round(raw / step) * step;
+        syncSlider(data, true);
+      });
+    }
+  }
+
+  function setPreset(id) {
+    $("preset").value = id;
+    fields.forEach((data, index) => {
+      $(data[0]).value = presets[id][index];
+      syncSlider(data);
+    });
+    $("delay").value = presets[id].at(-1);
+    $("latency").value = 0;
+    resetTrack();
+  }
+
+  function renderGrid(root, doc) {
+    root.className = "grid";
+    root.replaceChildren();
+    for (let n = 1; n <= 64; n++) {
+      const tile = doc.createElement("div");
+      tile.className = "tile";
+      tile.dataset.id = "tile-" + n;
+      tile.dataset.name = "区块 " + n;
+      tile.textContent = String(n).padStart(2, "0");
+      tile.style.setProperty("--shade", `hsl(${244 + (n % 5) * 2} 82% ${96 - n * 17 % 14}%)`);
+      root.append(tile);
+    }
+  }
+
+  // 用两份清单表达新增和修改。四区块场景保留两个未变区域。
+  function mount(frame) {
+    const doc = frame.contentDocument;
+    doc.body.replaceChildren(doc.importNode($("demo").content, true));
+    const root = doc.querySelector("main");
+    const count = Number($("scene").value);
+    if (count === 64) renderGrid(root, doc);
+    const targets = [];
+    for (const el of root.querySelectorAll("[data-id]")) {
+      const { id, name } = el.dataset;
+      const changed = count !== 4 || !["title", "conversion"].includes(id);
+      let kind = effect;
+      if (effect === "mixed") kind = targets.length % 2 === 0 ? "reveal" : "highlight";
+      el.dataset.agentosPreviewId = id;
+      el.dataset.agentosPreviewRevision = changed && kind === "highlight" ? "2" : "1";
+      if (changed) targets.push({ id, name, effect: kind });
+    }
+    return targets;
+  }
+
+  function setStatus(label, note, tone = "") {
+    $("status").querySelector("span").textContent = label;
+    $("status").dataset.tone = tone;
+    $("note").textContent = note;
+    $("note").dataset.tone = tone;
+  }
+
+  function drawTrack(ids) {
+    const track = $("track");
+    track.replaceChildren();
+    track.classList.toggle("grid", items.length === 64);
+    for (const item of items) {
+      const part = document.createElement("div");
+      part.className = "part";
+      const included = ids.includes(item.id);
+      if (included) part.classList.add(item.effect);
+      part.title = item.name + " · " + (included ? effectLabels[item.effect] : "直接显示");
+      part.innerHTML = "<i><b></b></i>";
+      if (items.length < 64) part.append(item.name);
+      item.part = part;
+      track.append(part);
+    }
+  }
+
+  function estimatePlayback(cfg, count) {
+    // 依次把区块分给最先空闲的光标，未领到区块的光标不会延长播放。
+    const available = Array.from(
+      { length: Math.min(count, cfg.cursorCount) },
+      (_, index) => index * cfg.staggerMs
+    );
+    let duration = 0;
+    for (let i = 0; i < count; i++) {
+      const start = Math.min(...available);
+      duration = start + cfg.targetDurationMs;
+      available[available.indexOf(start)] = duration;
+    }
+    return duration;
+  }
+
+  function resetTrack() {
+    if (mode === "native") return;
+    stop();
+    $("play").querySelector("span").textContent = "播放动画";
+    $("time").textContent = "";
+    $("hint").textContent = mode === "sdk"
+      ? "启动间隔为 0 时光标同时出发，空闲后继续处理下一区块。此模式仅绘制区块。SDK 1.2.0 使用「CursorCrew 完整版」中的效果。"
+      : "Console 用 150 ms 获取清单和准备回执。SDK 准备完成后单独等待构建确认，开始播放才计算整轮时限。";
+    if (!form.checkValidity()) {
+      drawTrack([]);
+      return setStatus("请检查参数", "请输入有效范围内的整数。", "warn");
+    }
+    const cfg = settings();
+    const count = Math.min(items.length, cfg.maxTargets);
+    const targets = items.slice(0, count);
+    drawTrack(targets.map(item => item.id));
+    if (motion.matches) {
+      drawTrack([]);
+      return setStatus("已启用减少动态效果", "SDK 会跳过动画。请在系统中关闭减少动态效果后测试。", "warn");
+    }
+    if (mode === "console" && $("latency").valueAsNumber >= 150) {
+      drawTrack([]);
+      return setStatus("预计清单超时", "模拟清单延迟达到 Console 的 150 ms 上限。", "warn");
+    }
+    if ($("delay").valueAsNumber >= cfg.prepareTimeoutMs) {
+      return setStatus("预计准备超时", "确认延迟达到准备上限，SDK 将跳过播放并解除遮罩。", "warn");
+    }
+    const duration = estimatePlayback(cfg, count);
+    const cut = duration >= cfg.playTimeoutMs;
+    const note = cut
+      ? `${count} 个区块需要约 ${duration} ms。请为帧间切换预留时间。`
+      : `计划播放 ${count} 个区块 · 最多 ${Math.min(count, cfg.cursorCount)} 个光标 · 间隔 ${cfg.staggerMs} ms`;
+    setStatus(cut ? "预计播放超时" : "等待播放", note, cut ? "warn" : "");
+    $("time").textContent = `预计 ${(Math.min(duration, cfg.playTimeoutMs) / 1000).toFixed(2)} s`;
+  }
+
+  function showFrame(run) {
+    if (screen === run.frame) return;
+    screen.remove();
+    screen = run.frame;
+    screen.id = "screen";
+    screen.style.removeProperty("opacity");
+    screen.style.removeProperty("pointer-events");
+    screen.removeAttribute("aria-hidden");
+  }
+
+  function renderClock(run) {
+    const now = performance.now();
+    const start = run.started ?? run.ready ?? run.begin;
+    const stage = run.started ? "播放" : run.ready ? "等待" : "清单";
+    $("time").textContent = `${stage} ${((now - start) / 1000).toFixed(2)} s`;
+    for (const [item, started] of run.playing) {
+      const fraction = Math.min(1, (now - started) / run.cfg.targetDurationMs);
+      item.part.querySelector("b").style.transform = `scaleX(${fraction})`;
+    }
+  }
+
+  function updateProgress(run, event, id) {
+    if (active !== run) return;
+    if (event !== "start" && event !== "done") {
+      run.reason = event;
+      return;
+    }
+    const item = items.find(entry => entry.id === id);
+    if (event === "start") {
+      run.playing.set(item, performance.now());
+      run.peak = Math.max(run.peak, run.playing.size);
+      item.part.classList.add("live");
+    } else {
+      item.part.classList.replace("live", "done");
+      item.part.querySelector("b").style.removeProperty("transform");
+      run.playing.delete(item);
+      run.done++;
+    }
+    setStatus(`播放中 · ${run.playing.size} 个光标`,
+      `已完成 ${run.done} / ${run.ids.length} 个区块 · 按 Esc 可中断`, "active");
+  }
+
+  function finish(run, reason) {
+    if (active !== run) return;
+    active = null;
+    clearTimeout(run.delay);
+    clearTimeout(run.latency);
+    cancelAnimationFrame(run.raf);
+    run.after?.animation?.controller.abort();
+    run.channel?.close();
+    run.sdk?.close();
+    showFrame(run);
+    $("stop").disabled = true;
+    $("play").querySelector("span").textContent = "重新播放";
+    renderClock(run);
+    for (const item of items) {
+      if (!item.part.classList.contains("done") && !run.playing.has(item)) item.part.className = "part";
+      item.part.classList.remove("live");
+    }
+    const results = {
+      completed: ["播放完成", `已播放 ${run.done} 个 · 直接显示 ${items.length - run.done} 个 · 峰值 ${run.peak} 个光标`, "ok"],
+      "prepare-timeout": ["准备超时", `等待达到 ${run.cfg.prepareTimeoutMs} ms，已跳过本轮动画。`],
+      "play-timeout": ["播放超时", `已完整播放 ${run.done} 个，达到 ${run.cfg.playTimeoutMs} ms 后直接显示其余内容。`],
+      "host-timeout": ["Console 准备超时", "在 150 ms 内未完成清单比较与准备，已跳过动画。"],
+      "reduced": ["减少动态效果", "系统已启用减少动态效果，SDK 跳过动画。"],
+      hidden: ["页面已隐藏", "切到后台时 SDK 会终止本轮动画。"],
+      stopped: ["已停止", `已完整播放 ${run.done} 个，其他内容已显示。`],
+      cancelled: ["播放已中断", "交互、尺寸变化或页面隐藏都会中断动画。"],
+      skipped: ["已跳过", "请检查预览是否可见、浏览器是否支持动画。"],
+      error: ["无法启动", "请使用较新版本的 Chrome、Edge 或 Safari 打开此文件。"],
+    };
+    const [label, detail, tone] = results[reason] ?? results.skipped;
+    setStatus(label, detail, tone ?? "warn");
+  }
+
+  function stop() {
+    if (active) finish(active, "stopped");
+  }
+
+  function receive(run, message) {
+    if (active !== run) return;
+    if (message.kind === "preview:manifest") run.manifest = message;
+    if (message.kind === "preview:prepared") {
+      run.ids = message.targetIds;
+      run.ready = performance.now();
+    }
+    run.channel?.receive(message);
+    if (message.kind === "preview:finished" && !run.negotiating) {
+      finish(run, run.reason ?? message.status);
+    }
+  }
+
+  // 模拟同一应用的上一次构建。已存在且版本相同的区域保留在清单中。
+  function previousManifest(doc) {
+    const regions = [];
+    for (const el of doc.querySelectorAll("[data-id]")) {
+      const id = el.dataset.id;
+      if (!items.some(item => item.id === id && item.effect === "reveal")) {
+        regions.push({ id, revision: 1 });
+      }
+    }
+    return { view: "sales", regions };
+  }
+
+  async function prepare(run) {
+    const doc = run.frame.contentDocument;
+    const previous = previousManifest(doc);
+    if (mode === "sdk") {
+      run.planId = "lab";
+      run.sdk.markRendered();
+      run.sdk.receive({ kind: "preview:describe", requestId: "demo" });
+      const targets = comparePreviewManifests(previous, run.manifest);
+      run.sdk.receive({ kind: "preview:prepare", planId: run.planId, view: "sales", targets });
+      return;
+    }
+
+    // 本地桥接真实 Console 通道与 iframe。只模拟清单往返和构建确认，不请求服务器。
+    run.channel = new ApplicationPreviewChannel(message => {
+      if (message.kind === "preview:describe" && $("latency").valueAsNumber > 0) {
+        run.latency = setTimeout(() => run.sdk.receive(message), $("latency").valueAsNumber);
+      } else {
+        run.sdk.receive(message);
+      }
+    });
+    run.sdk.markRendered();
+    const identity = { mode: "development", applicationId: "lab", applicationVersionId: "test", sessionId: "local" };
+    const before = {
+      bootstrap: { identity: { ...identity, buildId: "a", editSequence: 1 } },
+      host: { preview: { supported: true, describe: () => Promise.resolve(previous) } },
+    };
+    run.after = {
+      bootstrap: { identity: { ...identity, buildId: "b", editSequence: 2 } },
+      host: { preview: run.channel },
+    };
+    await preparePreviewAnimation(before, run.after);
+    run.planId = run.after.animation?.planId;
+  }
+
+  async function play() {
+    stop();
+    if (!form.reportValidity()) return;
+    if (motion.matches) return resetTrack();
+    if (matchMedia("(max-width: 900px)").matches) $("preview").scrollIntoView({ block: "nearest" });
+    const frame = document.createElement("iframe");
+    frame.title = screen.title;
+    frame.style.cssText = "opacity:0;pointer-events:none";
+    frame.setAttribute("aria-hidden", "true");
+    $("viewport").append(frame);
+    const run = {
+      frame, cfg: settings(), done: 0, ids: [], playing: new Map(), peak: 0,
+      negotiating: true, begin: performance.now(),
+    };
+    active = run;
+    try {
+      items = mount(frame);
+      drawTrack([]);
+      const script = frame.contentDocument.createElement("script");
+      script.textContent = $("library").textContent + "\n" + $("engine").textContent;
+      frame.contentDocument.body.append(script);
+      run.sdk = frame.contentWindow.createPreviewAnimator(
+        message => receive(run, message), run.cfg, (event, id) => updateProgress(run, event, id)
+      );
+      $("stop").disabled = false;
+      $("play").querySelector("span").textContent = "重新播放";
+      setStatus("准备中", "正在比较区块清单…", "active");
+      function tick() {
+        if (active !== run) return;
+        renderClock(run);
+        run.raf = requestAnimationFrame(tick);
+      }
+      tick();
+      await prepare(run);
+      if (active !== run) return;
+      run.negotiating = false;
+      if (!run.planId || !run.ids.length) {
+        let reason = "skipped";
+        if (motion.matches) reason = "reduced";
+        else if (document.hidden) reason = "hidden";
+        else if (!run.ready && mode === "console") reason = "host-timeout";
+        finish(run, reason);
+        return;
+      }
+      drawTrack(run.ids);
+      const wait = $("delay").valueAsNumber;
+      setStatus("等待确认", `模拟确认延迟 ${wait} ms · 准备上限 ${run.cfg.prepareTimeoutMs} ms`, "active");
+      run.delay = setTimeout(() => {
+        if (active !== run) return;
+        showFrame(run);
+        run.started = performance.now();
+        if (run.channel) {
+          if (!run.channel.play(run.planId)) finish(run, "skipped");
+        } else {
+          run.sdk.receive({ kind: "preview:play", planId: run.planId });
+        }
+      }, wait);
+    } catch (error) {
+      finish(run, "error");
+      console.error(error);
+    }
+  }
+
+  // 原生模式只在独立静态画布上操作。每个场景只有一个 Crew 和一条时间线。
+  const nativeForm = $("nativeControls");
+  const defaultAgents = CursorCrew.DEFAULT_AGENTS;
+  const regionRules = new Map();
+  let customAgents = [];
+  let nativeRun;
+  let advanced;
+  const nativeStyle = `
+    [data-assemble-pending] { visibility: hidden }
+    [data-assemble="skip"] { visibility: visible }
+    body.below-fold { overflow-y: auto; scrollbar-width: none }
+    body.below-fold::before { content: ""; display: block; height: 102vh }
+    .cc-tag { max-width: 235px; overflow: hidden; text-overflow: ellipsis }
+  `;
+
+  function nativeOptions() {
+    const count = $("agents").valueAsNumber;
+    const agents = customAgents.length ? Array.from({length: count}, (_, index) => agentFor(index)) : count;
+    return {
+      agents, duration: $("duration").valueAsNumber, speed: $("speed").valueAsNumber,
+      typing: $("typing").value, maxTasks: $("maxTasks").valueAsNumber,
+      labels: $("labels").checked, actions: $("labels").checked && $("actions").checked,
+      trigger: advanced.trigger, autoplay: advanced.autoplay, cleanup: advanced.cleanup,
+      zIndex: advanced.zIndex, reducedMotion: advanced.reducedMotion
+    };
+  }
+
+  function agentFor(index, reset = false) {
+    if (!reset && customAgents[index]) return customAgents[index];
+    const base = defaultAgents[index % defaultAgents.length];
+    const cycle = Math.floor(index / defaultAgents.length);
+    return {name: cycle ? base.name + " " + (cycle + 1) : base.name, color: base.color};
+  }
+
+  function syncCrew() {
+    for (const id of ["agents", "speed", "duration"]) {
+      const slider = $(id + "Range");
+      slider.value = $(id).value;
+      const fraction = (slider.valueAsNumber - Number(slider.min)) / (Number(slider.max) - Number(slider.min));
+      slider.style.setProperty("--pct", (fraction * 100) + "%");
+    }
+    const fixed = $("duration").valueAsNumber > 0;
+    if (fixed && !$("speed").validity.valid) $("speed").value = $("speed").defaultValue;
+    $("speed").disabled = $("speedRange").disabled = fixed;
+    $("actions").disabled = !$("labels").checked;
+    $("runNative").querySelector("span").textContent = advanced.autoplay ? "播放动画" : "准备动画";
+    const swatches = $("agentSwatches");
+    swatches.replaceChildren();
+    const count = Math.min(24, $("agents").valueAsNumber || 0);
+    for (let i = 0; i < Math.min(count, 5); i++) {
+      const person = agentFor(i);
+      const dot = document.createElement("span");
+      dot.style.backgroundColor = person.color;
+      dot.title = person.name;
+      dot.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m3 2 2.5 14 3-5 4 6 2-1.4-4-6.1 6-.5Z"/></svg>';
+      swatches.append(dot);
+    }
+    if (count > 5) {
+      const more = document.createElement("span");
+      more.style.backgroundColor = "#696f85";
+      more.textContent = "+" + (count - 5);
+      swatches.append(more);
+    }
+    if (mode !== "native") return;
+    let hint = "光标会绘制容器、输入文字并放置媒体。拖动时间线可定位并暂停，播放倍率仅影响本次预览。";
+    if ($("duration").valueAsNumber > 0) hint = "固定时长会覆盖自然速度。将整页时长设为 0，即可按内容量和速度自动决定播放时间。";
+    if ($("typing").value === "word") hint = "逐词模式按空白分段。对没有空格的中文，可切换到逐字模式查看输入光标。";
+    if ($("nativeDemo").value === "writing" && $("typing").value === "auto") {
+      hint = "自动模式下，短标题按字输入，超过 160 个字符的正文按空白分词。切换到逐字模式可对比光标移动和换行。";
+    }
+    if ($("maxTasks").valueAsNumber < 64) {
+      hint += " 任务上限只合并嵌套元素，顶层任务可能超过设定值。";
+    }
+    if ($("nativeDemo").value === "long") {
+      hint = "光标接近底部时，预览区会向下滚动。手动滚动可接管视角，重新勾选「跟随光标滚动」即可继续跟随。" +
+        " " + hint;
+    }
+    if (!advanced.cleanup) hint += " 已关闭结束还原，点击停止可清理浮层。";
+    $("hint").textContent = hint;
+  }
+
+  function setNativeStatus(text, tone = "") {
+    $("nativeStatus").dataset.tone = tone;
+    const label = $("nativeStatus").querySelector("span");
+    if (label.textContent !== text) label.textContent = text;
+  }
+
+  function nativeIdle(message = "等待播放") {
+    $("nativeStats").textContent = "整页扫描 · " + ($("agents").value || "0") + " 个光标";
+    $("nativeProgress").value = "0";
+    $("nativeProgress").setAttribute("aria-valuetext", "0%");
+    $("nativeProgress").style.setProperty("--pct", "0%");
+    $("nativeTime").textContent = "0.00 s";
+    $("destroyNative").disabled = $("pauseNative").disabled = true;
+    $("finishNative").disabled = $("nativeProgress").disabled = true;
+    $("enterView").hidden = true;
+    setNativeStatus(message);
+    setPauseButton(false);
+  }
+
+  function newScene() {
+    const frame = document.createElement("iframe");
+    frame.id = "screen";
+    frame.title = "应用动画预览";
+    screen.replaceWith(frame);
+    screen = frame;
+  }
+
+  function nativeMarkup(doc) {
+    const scene = $("nativeDemo").value;
+    const templates = { long: "nativeScene", projects: "nativeScene", writing: "writingScene", sales: "demo", grid: "demo" };
+    const fragment = doc.importNode($(templates[scene]).content, true);
+    const root = fragment.querySelector("main");
+    const names = ["页头与按钮", "项目进度与插画", "今日任务", "任务统计"];
+    if (scene === "long") {
+      root.classList.add("long");
+      root.append(doc.importNode($("projectDetails").content, true));
+    }
+    if (scene === "grid") renderGrid(root, doc);
+    Array.from(root.children).forEach((el, i) => {
+      const name = el.dataset.name || names[i] || "区块 " + (i + 1);
+      const rule = regionRules.get(scene)?.[i];
+      el.dataset.partName = name;
+      if (rule) el.dataset.assemble = rule;
+    });
+    const style = doc.createElement("style");
+    style.textContent = nativeStyle;
+    fragment.prepend(style);
+    return fragment;
+  }
+
+  function mountNative() {
+    newScene();
+    const doc = screen.contentDocument;
+    doc.body.append(nativeMarkup(doc));
+    const script = doc.createElement("script");
+    script.textContent = $("library").textContent;
+    doc.head.append(script);
+    return doc.querySelector("main");
+  }
+
+  function destroyNative(message = "等待播放") {
+    const previous = nativeRun;
+    nativeRun = null;
+    if (previous) {
+      previous.crew?.destroy();
+      previous.resize?.disconnect();
+      previous.root.ownerDocument.body.classList.remove("below-fold");
+      previous.root.removeAttribute("data-assemble-pending");
+      previous.root.ownerDocument.getElementById("cursorcrew-css")?.remove();
+    }
+    nativeIdle(message);
+  }
+
+  function nativeReady() {
+    syncCrew();
+    destroyNative(nativeForm.checkValidity() ? "等待播放" : "请检查参数");
+    if (motion.matches && advanced.reducedMotion === "respect") {
+      setNativeStatus("系统已开启减少动态效果", "warn");
+    }
+  }
+
+  function setPauseButton(running) {
+    $("pauseNative").querySelector("span").textContent = running ? "暂停" : "播放";
+    $("pauseNative").querySelector("path").setAttribute("d", running ? "M8 5v14M16 5v14" : "M6 4l13 8-13 8Z");
+  }
+
+  function updateNativeTime(run, fraction) {
+    const p = Math.min(1, Math.max(0, fraction));
+    $("nativeProgress").value = Math.round(p * 1000);
+    $("nativeProgress").style.setProperty("--pct", (p * 100) + "%");
+    $("nativeProgress").setAttribute("aria-valuetext", (p * 100).toFixed(1) + "%");
+    $("nativeTime").textContent = `${(p * run.length).toFixed(2)} / ${run.length.toFixed(2)} s`;
+  }
+
+  function showStats(run) {
+    const layer = run.root.ownerDocument.querySelector(".cc-layer");
+    const total = layer.querySelectorAll(".cc-draw").length;
+    const media = layer.querySelectorAll('[data-kind="media"]').length;
+    const chunks = run.root.querySelectorAll("[data-cc-chunk]").length;
+    $("nativeStats").textContent = `${total} 项绘制 · ${chunks} 个文字片段 · ${media} 项媒体`;
+  }
+
+  // 与导出的播放器共用。每次重播都会创建新的浮层，开始时重新收集光标。
+  function followDrawing(doc = document, inset = 0, onManual = () => {}) {
+    const view = doc.defaultView;
+    const layers = doc.querySelectorAll("body > .cc-layer");
+    if (!view || layers.length !== 1 || !doc.scrollingElement) return;
+    const layer = layers[0];
+    const limit = doc.scrollingElement.scrollHeight - view.innerHeight;
+    if (limit <= 1) return;
+    const agents = Array.from(layer.querySelectorAll(".cc-agent"), element => ({
+      element, tag: element.querySelector(".cc-tag"),
+    }));
+    const pending = Array.from(layer.querySelectorAll(".cc-draw"), box => ({
+      style: box instanceof view.HTMLElement ? box.style : null,
+      y: box.getBoundingClientRect().top + view.scrollY,
+    })).sort((a, b) => a.y - b.y);
+    let next = 0;
+    const height = view.innerHeight - inset;
+    let last = view.performance.now();
+    let expected = view.scrollY;
+    let destination = expected;
+    let held = false;
+    return (seek = false) => {
+      if (held || !layer.isConnected) return;
+      const top = view.scrollY;
+      // 滚轮、触摸、键盘或拖动滚动条造成的位移优先，避免与用户争抢视角。
+      if (Math.abs(top - expected) > 1) {
+        held = true;
+        onManual();
+        return;
+      }
+      let highest = Infinity;
+      let lowest = 0;
+      for (const {element, tag} of agents) {
+        if (!(element instanceof view.HTMLElement) || element.style.visibility === "hidden") continue;
+        if (tag?.getAttribute("data-action")?.startsWith("done")) continue;
+        const y = element.getBoundingClientRect().top;
+        highest = Math.min(highest, y);
+        lowest = Math.max(lowest, y);
+      }
+      // 优先让上下两个光标同屏。间距超过一屏时只向下追，避免在两个任务间反复跳动。
+      if (lowest > height * 0.82) {
+        const preferred = Math.min(lowest - height * 0.63, highest - 24);
+        const shift = Math.max(preferred, lowest - height * 0.91);
+        while (next < pending.length && parseFloat(pending[next].style?.width || "") > 0) next++;
+        const ahead = next < pending.length ? pending[next].y - height * 0.24 : limit;
+        destination = Math.max(destination, Math.min(limit, ahead, top + shift));
+      }
+      // 直接在原生播放帧内插值，暂停和销毁后没有额外的滚动动画。
+      const now = view.performance.now();
+      const dt = Math.min(now - last, 50);
+      last = now;
+      const gap = destination - top;
+      if (gap < 1) return;
+      const step = seek ? gap : Math.max(1, gap * (1 - Math.exp(-dt / 95)));
+      view.scrollTo({ top: top + step, behavior: "instant" });
+      expected = view.scrollY;
+    };
+  }
+
+  function setFollow(run) {
+    run.follow = null;
+    if (!$("followScroll").checked || run.waiting || run.done) return;
+    run.follow = followDrawing(run.root.ownerDocument, 0, () => {
+      $("followScroll").checked = false;
+      toast("已切换到手动滚动，勾选「跟随光标滚动」可恢复。");
+    });
+  }
+
+  function moveToStart(run) {
+    const view = run.root.ownerDocument.defaultView;
+    // 限定在预览文档内，避免 scrollIntoView 连带滚动外层调试台。
+    const top = view.document.body.classList.contains("below-fold")
+      ? view.scrollY + run.root.getBoundingClientRect().top : 0;
+    view.scrollTo({top, behavior: "instant"});
+  }
+
+  function activateTimeline(run) {
+    const timeline = run.crew.timeline;
+    run.scale = timeline.timeScale();
+    run.length = timeline.duration() / run.scale;
+    timeline.timeScale(run.scale * Number($("rate").value));
+    run.done = false;
+    run.waiting = false;
+    $("pauseNative").disabled = $("finishNative").disabled = false;
+    $("destroyNative").disabled = $("nativeProgress").disabled = false;
+    setPauseButton(timeline.isActive());
+    showStats(run);
+    updateNativeTime(run, 0);
+  }
+
+  function startNative(manualReplay = false, scrollToPreview = true) {
+    if (!nativeForm.reportValidity()) return;
+    destroyNative();
+    if (scrollToPreview && matchMedia("(max-width: 900px)").matches) {
+      $("preview").scrollIntoView({ block: "nearest" });
+    }
+    const root = mountNative();
+    const options = nativeOptions();
+    const doc = root.ownerDocument;
+    const run = { root, length: 0, done: false, waiting: false };
+    nativeRun = run;
+    if (manualReplay) {
+      options.autoplay = true;
+      options.trigger = "immediate";
+    }
+    const reduced = motion.matches && options.reducedMotion === "respect";
+    const wait = options.autoplay && options.trigger === "viewport" && !reduced &&
+      "IntersectionObserver" in doc.defaultView;
+    if (advanced.pending) root.setAttribute("data-assemble-pending", "");
+    doc.addEventListener("keydown", event => {
+      if (event.key === "Escape" && nativeRun === run) destroyNative("已停止并还原");
+    });
+    if (wait) doc.body.classList.add("below-fold");
+    try {
+      run.crew = doc.defaultView.CursorCrew.assemble(root, {
+        ...options,
+        onStart() {
+          if (nativeRun !== run) return;
+          run.waiting = false;
+          setFollow(run);
+          $("pauseNative").disabled = $("nativeProgress").disabled = false;
+          if (document.activeElement === $("enterView")) $("pauseNative").focus({preventScroll:true});
+          $("enterView").hidden = true;
+          setPauseButton(true);
+          setNativeStatus("正在组装", "active");
+        },
+        onProgress(progress) {
+          if (nativeRun !== run) return;
+          if (progress < 1) run.follow?.(!run.crew.timeline.isActive());
+          updateNativeTime(run, progress);
+        },
+        onComplete() {
+          if (nativeRun !== run) return;
+          if (reduced) {
+            destroyNative();
+            setNativeStatus("系统已开启减少动态效果", "warn");
+            return;
+          }
+          run.done = true;
+          run.follow = null;
+          $("enterView").hidden = true;
+          $("finishNative").disabled = $("pauseNative").disabled = true;
+          $("destroyNative").disabled = options.cleanup;
+          setPauseButton(false);
+          setNativeStatus("播放完成", "ok");
+          updateNativeTime(run, 1);
+        }
+      });
+      if (reduced) return;
+      activateTimeline(run);
+      run.waiting = wait;
+      if (wait) {
+        $("enterView").hidden = false;
+        $("pauseNative").disabled = $("nativeProgress").disabled = true;
+        setNativeStatus("等待进入视口");
+      } else if (!options.autoplay) {
+        setNativeStatus("准备完成，点击播放");
+      } else {
+        setNativeStatus("正在组装", "active");
+      }
+      const bounds = screen.getBoundingClientRect();
+      run.resize = new ResizeObserver(() => {
+        if (nativeRun !== run) return;
+        const now = screen.getBoundingClientRect();
+        if (Math.abs(now.width - bounds.width) > 1 || Math.abs(now.height - bounds.height) > 1) {
+          destroyNative("画布尺寸变化，已还原");
+        }
+      });
+      run.resize.observe(screen);
+    } catch (error) {
+      destroyNative();
+      mountNative();
+      setNativeStatus("无法播放，已还原", "warn");
+      console.error(error);
+    }
+  }
+
+  function replayNative() {
+    const run = nativeRun;
+    if (!run || !run.crew || run.waiting || (motion.matches && advanced.reducedMotion === "respect")) {
+      startNative(true);
+      return;
+    }
+    if ($("followScroll").checked) moveToStart(run);
+    run.crew.replay();
+    activateTimeline(run);
+    setNativeStatus("正在组装", "active");
+  }
+
+  function togglePaused() {
+    const run = nativeRun;
+    if (!run || run.done || run.waiting) return;
+    if (run.crew.timeline.isActive()) {
+      run.crew.pause();
+      setPauseButton(false);
+      setNativeStatus("已暂停");
+    } else {
+      run.crew.play();
+      setPauseButton(true);
+      setNativeStatus("正在组装", "active");
+    }
+  }
+
+  function saveAdvanced() {
+    advanced = {
+      autoplay: $("autoplay").checked, trigger: $("trigger").value,
+      cleanup: $("cleanup").checked, reducedMotion: $("reducedMotion").value,
+      zIndex: $("zIndex").valueAsNumber, pending: $("pending").checked,
+    };
+  }
+
+  function resetNative(autostart = false) {
+    nativeForm.reset();
+    $("advancedForm").reset();
+    $("trigger").disabled = false;
+    saveAdvanced();
+    customAgents = [];
+    regionRules.clear();
+    $("nativeDemo").value = "long";
+    $("followScroll").checked = true;
+    $("rate").value = "1";
+    nativeReady();
+    if (autostart && !motion.matches) startNative(false, false);
+    else mountNative();
+  }
+
+  for (const id of ["agents", "speed", "duration"]) {
+    $(id + "Range").addEventListener("input", event => {
+      $(id).value = event.currentTarget.value;
+    });
+  }
+  nativeForm.addEventListener("input", nativeReady);
+  nativeForm.addEventListener("submit", event => {
+    event.preventDefault();
+    startNative();
+  });
+  $("resetCrew").onclick = () => resetNative();
+  $("destroyNative").onclick = () => destroyNative("已停止并还原");
+  $("nativeDemo").onchange = () => {
+    nativeReady();
+    mountNative();
+  };
+  $("pauseNative").onclick = togglePaused;
+  $("followScroll").onchange = () => {
+    if (nativeRun) setFollow(nativeRun);
+  };
+  $("replayNative").onclick = replayNative;
+  $("finishNative").onclick = () => {
+    if (nativeRun?.waiting) moveToStart(nativeRun);
+    nativeRun?.crew.finish();
+  };
+  $("enterView").onclick = () => { if (nativeRun) moveToStart(nativeRun); };
+  $("rate").onchange = () => {
+    if (nativeRun && !nativeRun.done) nativeRun.crew.timeline.timeScale(nativeRun.scale * Number($("rate").value));
+  };
+  $("nativeProgress").oninput = event => {
+    const run = nativeRun;
+    if (!run || run.waiting) return;
+    const fraction = event.target.valueAsNumber / 1000;
+    // 原生时间线不会倒放已完成的动画。回拖时重建再向前定位。
+    if (run.done || fraction < run.crew.timeline.progress()) {
+      if ($("followScroll").checked) moveToStart(run);
+      run.crew.replay();
+      activateTimeline(run);
+    }
+    run.crew.pause();
+    run.crew.timeline.progress(fraction);
+    if (!run.done) {
+      setPauseButton(false);
+      setNativeStatus("已暂停");
+    }
+  };
+
+  for (const dialog of document.querySelectorAll(".dialog")) {
+    dialog.querySelector(".closebtn").onclick = () => dialog.close();
+  }
+  function editAgents(reset) {
+    const editor = $("agentEditor");
+    editor.replaceChildren();
+    for (let i = 0; i < $("agents").valueAsNumber; i++) {
+      const person = agentFor(i, reset);
+      const row = document.createElement("div");
+      row.innerHTML = `<code>${String(i + 1).padStart(2, "0")}</code><input type="text" required maxlength="40" pattern=".*\\S.*" aria-label="光标 ${i+1} 名称"><input type="color" aria-label="光标 ${i+1} 颜色">`;
+      row.querySelector("input").autofocus = i === 0;
+      row.querySelector("input").value = person.name;
+      row.lastElementChild.value = person.color;
+      editor.append(row);
+    }
+  }
+  $("editAgents").onclick = () => {
+    if (!nativeForm.reportValidity()) return;
+    editAgents(false);
+    $("agentDialog").showModal();
+  };
+  $("defaultAgents").onclick = () => editAgents(true);
+  $("agentForm").onsubmit = event => {
+    event.preventDefault();
+    customAgents = Array.from($("agentEditor").children, row => ({
+      name: row.querySelector("input").value.trim(), color: row.lastElementChild.value,
+    }));
+    $("agentDialog").close();
+    nativeReady();
+  };
+  $("editRegions").onclick = () => {
+    const editor = $("regionEditor");
+    editor.replaceChildren();
+    const scene = $("nativeDemo").value;
+    const root = nativeMarkup(document).querySelector("main");
+    Array.from(root.children).forEach((el, index) => {
+      const row = document.createElement("label");
+      row.textContent = el.dataset.partName;
+      const select = document.createElement("select");
+      select.autofocus = index === 0;
+      select.append(new Option("递归绘制", ""), new Option("整块揭示", "block"), new Option("跳过", "skip"));
+      select.value = regionRules.get(scene)?.[index] || "";
+      row.append(select);
+      editor.append(row);
+    });
+    $("regionDialog").showModal();
+  };
+  $("allDetail").onclick = () => {
+    for (const select of $("regionEditor").querySelectorAll("select")) select.value = "";
+  };
+  $("regionForm").onsubmit = event => {
+    event.preventDefault();
+    regionRules.set($("nativeDemo").value, [...$("regionEditor").querySelectorAll("select")].map(s => s.value));
+    $("regionDialog").close();
+    nativeReady();
+    mountNative();
+  };
+  $("moreOptions").onclick = () => {
+    for (const [id, value] of Object.entries(advanced)) {
+      if (typeof value === "boolean") $(id).checked = value;
+      else $(id).value = value;
+    }
+    $("trigger").disabled = !$("autoplay").checked;
+    $("advancedDialog").showModal();
+  };
+  $("autoplay").onchange = () => $("trigger").disabled = !$("autoplay").checked;
+  $("advancedForm").onsubmit = event => {
+    event.preventDefault();
+    saveAdvanced();
+    $("advancedDialog").close();
+    nativeReady();
+  };
+
+
+  function saveFile(name, source, mime = "text/plain") {
+    const blob = new Blob([source], { type: mime + ";charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.download = name;
+    link.href = url;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  function optionsCode() {
+    // 自定义名称可能包含 HTML 的脚本结束标签。
+    return JSON.stringify(nativeOptions(), null, 2).replaceAll("<", "\\u003c");
+  }
+
+  function demoSource() {
+    // 从原始模板导出，不能把播放到一半时的隐藏样式或拆分文字写进文件。
+    const container = document.createElement("div");
+    container.append(nativeMarkup(document));
+    if (advanced.pending) container.querySelector("main").setAttribute("data-assemble-pending", "");
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CursorCrew · ${$("nativeDemo").selectedOptions[0].textContent}</title>
+<style>
+  body { padding-bottom: 60px !important; min-height: 480px; overflow-y: auto !important }
+  #controls { position: fixed; bottom: 12px; inset-inline: 0; display: flex; gap: 8px;
+              justify-content: center; z-index: 2147483647 }
+  #controls button { background: #584bd1; color: white; padding: 7px 13px;
+                     border: none; border-radius: 8px; font: 14px/1.4 system-ui; cursor: pointer }
+  #controls button:disabled { opacity: .5; cursor: default }
+</style>
+<noscript><style>main[data-assemble-pending] { visibility: visible }</style></noscript>
+</head>
+<body>
+${container.innerHTML}
+<nav id="controls" aria-label="动画控制">
+  <button id="toggle">播放</button><button id="replay">重播</button>
+  <button id="finish">完成</button><button id="restore">还原</button>
+</nav>
+<script>${$("library").textContent}<\/script>
+<script>
+  const root = document.querySelector("main");
+  const toggle = document.getElementById("toggle");
+  const options = ${optionsCode()};
+  const followScroll = ${$("followScroll").checked};
+  ${followDrawing.toString()}
+  let follow;
+  let crew;
+  function restore() {
+    crew?.destroy();
+    crew = null;
+    follow = null;
+    root.removeAttribute("data-assemble-pending");
+    toggle.textContent = "播放";
+    toggle.disabled = false;
+  }
+  function start(manual) {
+    if (crew) restore();
+    if (followScroll && manual) window.scrollTo({ top: 0, behavior: "instant" });
+    try {
+      crew = CursorCrew.assemble(root, {
+        ...options,
+        autoplay: manual || options.autoplay,
+        trigger: manual ? "immediate" : options.trigger,
+        onStart() {
+          toggle.textContent = "暂停";
+          if (followScroll) follow = followDrawing(document, 60);
+        },
+        onProgress(p) { if (p < 1) follow?.(); },
+        onComplete() {
+          follow = null;
+          toggle.textContent = "播放";
+          toggle.disabled = true;
+        }
+      });
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  }
+  toggle.onclick = () => {
+    if (!crew) return start(true);
+    if (crew.timeline.isActive()) {
+      crew.pause();
+      toggle.textContent = "播放";
+    } else {
+      crew.play();
+      toggle.textContent = "暂停";
+    }
+  };
+  document.getElementById("finish").onclick = () => crew?.finish();
+  document.getElementById("restore").onclick = restore;
+  document.getElementById("replay").onclick = () => start(true);
+  window.addEventListener("resize", restore);
+  start(false);
+<\/script>
+</body>
+</html>
+`;
+  }
+
+  function playerSource(react) {
+    const settings = `export const crewOptions: AssembleOptions = ${optionsCode()};
+
+type Callbacks = Pick<AssembleOptions, "onStart" | "onProgress" | "onComplete">;
+
+// 在独立的滚动文档中使用。手动滚动会停止本轮跟随。
+export const followScroll = ${$("followScroll").checked};
+${followDrawing.toString()}
+`;
+    if (!react) {
+      return `// 使用 @bokijonovm/cursorcrew 0.1.2。在静态内容布局完成后调用。
+import { assemble, type AssembleOptions, type Crew } from "@bokijonovm/cursorcrew";
+
+${settings}
+// 可在子元素标注 data-assemble="block" 或 "skip"。跳过区域可用 CSS 设为 visibility: visible。
+${advanced.pending ? '// 防止首帧闪现，在原始 HTML 的根元素添加 data-assemble-pending，\n// 并在样式表添加 [data-assemble-pending] { visibility: hidden }。\n' : ''}// 手动模式调用 crew.play()。可等待 crew.finished，卸载前调用 crew.destroy()。
+export function createCrew(target: Element, callbacks: Callbacks = {}): Crew {
+  let follow: ReturnType<typeof followDrawing>;
+  return assemble(target, {
+    ...crewOptions,
+    onStart() {
+      if (followScroll) follow = followDrawing(target.ownerDocument);
+      callbacks.onStart?.();
+    },
+    onProgress(p) {
+      if (p < 1) follow?.();
+      callbacks.onProgress?.(p);
+    },
+    onComplete() {
+      follow = undefined;
+      callbacks.onComplete?.();
+    },
+  });
+}
+`;
+    }
+    return `"use client";
+
+// 适用于独立静态子树。更新内容时更换组件 key，避免 React 在打字中途替换节点。
+import { forwardRef, useImperativeHandle, useRef, type ReactNode } from "react";
+import { useAssemble, type AssembleOptions, type Crew } from "@bokijonovm/cursorcrew/react";
+
+${settings}
+type Props = Callbacks & { children: ReactNode };
+
+// 用 ref.current?.play() 手动播放。useAssemble 会在组件卸载时销毁动画。
+export const CursorScene = forwardRef<Crew, Props>(function CursorScene(
+  { children, onStart, onProgress, onComplete }, ref,
+) {
+  const root = useRef<HTMLDivElement>(null);
+  const follow = useRef<ReturnType<typeof followDrawing>>(undefined);
+  const crew = useAssemble(root, {
+    ...crewOptions,
+    onStart() {
+      if (followScroll && root.current) follow.current = followDrawing(root.current.ownerDocument);
+      onStart?.();
+    },
+    onProgress(p) {
+      if (p < 1) follow.current?.();
+      onProgress?.(p);
+    },
+    onComplete() {
+      follow.current = undefined;
+      onComplete?.();
+    },
+  });
+  useImperativeHandle(ref, () => crew.current!, [crew]);
+  return (
+    <>
+      <style>{'${advanced.pending ? '[data-cursor-scene][data-assemble-pending] { visibility: hidden } ' : ''}[data-cursor-scene] [data-assemble="skip"] { visibility: visible }'}</style>
+      <div ref={root} data-cursor-scene=""${advanced.pending ? ' data-assemble-pending=""' : ''}>{children}</div>
+    </>
+  );
+});
+`;
+  }
+
+  $("downloadDemo").onclick = () => {
+    saveFile("cursorcrew-demo.html", demoSource(), "text/html");
+    $("exportDialog").close();
+  };
+  $("downloadNative").onclick = () => {
+    saveFile("cursorcrew.ts", playerSource(false));
+    $("exportDialog").close();
+  };
+  $("downloadReact").onclick = () => {
+    saveFile("CursorScene.tsx", playerSource(true));
+    $("exportDialog").close();
+  };
+  $("downloadSdk").onclick = () => {
+    const settings = {
+      ...nativeOptions(), autoplay: true, trigger: "immediate", cleanup: true, reducedMotion: "respect"
+    };
+    let code = $("nativeSdkSource").textContent.trimStart().replace(
+      /const crewOptions: AssembleOptions = \{[\s\S]*?\n\};/,
+      () => `const crewOptions: AssembleOptions = ${JSON.stringify(settings, null, 2)};`
+    );
+    if (!$("followScroll").checked) {
+      code = code.replace("const followScroll = true;", "const followScroll = false;");
+    }
+    saveFile("preview-animation.ts", code);
+    $("exportDialog").close();
+    toast("请用于新版本 SDK，保留已登记的历史版本。");
+  };
+
+  function select(group, value) {
+    for (const button of $(group).children) {
+      button.setAttribute("aria-pressed", String(button.dataset.value === value));
+    }
+    if (group === "mode") {
+      const native = value === "native";
+      for (const id of ["nativeControls", "nativeTools", "nativeReadout"]) $(id).hidden = !native;
+      for (const id of ["form", "legacyTools", "legacyReadout"]) $(id).hidden = native;
+      $("download").title = native ? "导出离线演示、原生播放器、React 组件或 SDK" : "导出多光标区块播放器";
+      mode = value;
+      $("latencyRow").hidden = mode === "sdk";
+      $("latency").disabled = mode === "sdk";
+    } else {
+      effect = value;
+    }
+  }
+
+  function refreshScene() {
+    stop();
+    if (mode === "native") {
+      nativeReady();
+      mountNative();
+      return;
+    }
+    destroyNative();
+    newScene();
+    items = mount(screen);
+    resetTrack();
+  }
+
+  for (const group of ["mode", "effect"]) {
+    $(group).addEventListener("click", e => {
+      const button = e.target.closest("button");
+      if (!button || button.getAttribute("aria-pressed") === "true") return;
+      select(group, button.dataset.value);
+      refreshScene();
+    });
+  }
+  $("scene").addEventListener("change", refreshScene);
+  $("preset").addEventListener("change", () => setPreset($("preset").value));
+  form.addEventListener("input", event => {
+    if (event.target.tagName !== "INPUT") return;
+    $("preset").value = "custom";
+    resetTrack();
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    play();
+  });
+  $("stop").addEventListener("click", stop);
+  $("reset").addEventListener("click", () => {
+    select("mode", "sdk");
+    select("effect", "mixed");
+    $("scene").value = "6";
+    setPreset("multi");
+    refreshScene();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+    if (mode === "native" && nativeRun) destroyNative("已停止并还原");
+    else stop();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && active) finish(active, "hidden");
+  });
+  motion.addEventListener("change", () => {
+    if (mode !== "native") resetTrack();
+    else if (advanced.reducedMotion === "respect") nativeReady();
+  });
+
+  function toast(message) {
+    $("toast").textContent = message;
+    $("toast").hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $("toast").hidden = true, 3000);
+  }
+
+  $("download").addEventListener("click", () => {
+    if (mode === "native") {
+      if (nativeForm.reportValidity()) $("exportDialog").showModal();
+      return;
+    }
+    if (!form.reportValidity()) return;
+    const cfg = settings();
+    const source = $("playerSource").textContent.trimStart().replace(
+      /^const (\w+) = \d+;$/gm,
+      (line, name) => Object.hasOwn(cfg, name) ? `const ${name} = ${cfg[name]};` : line
+    );
+    saveFile("preview-animation.ts", source);
+    toast("请将播放器用于新版本 SDK，保留已登记的历史版本。");
+  });
+
+  $("copy").addEventListener("click", async () => {
+    const native = mode === "native";
+    if (!(native ? nativeForm : form).reportValidity()) return;
+    const code = native ? optionsCode() : Object.entries(settings()).map(([key, value]) => `const ${key} = ${value};`).join("\n");
+    try {
+      await navigator.clipboard.writeText(code);
+      toast(native ? "已复制原生 CursorCrew 参数。" : "已复制 6 个参数。首次接入多光标时请导出完整播放器。");
+    } catch {
+      $("manualTitle").textContent = native ? "复制 CursorCrew 配置" : "复制到 preview-animation.ts";
+      $("source").rows = native ? 12 : 6;
+      $("source").value = code;
+      $("manual").showModal();
+      $("source").select();
+    }
+  });
+  $("close").addEventListener("click", () => $("manual").close());
+  buildFields();
+  select("mode", "native");
+  setPreset("multi");
+  resetNative(true);
+})();
+</script>
+</body>
+</html>

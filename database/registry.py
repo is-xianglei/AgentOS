@@ -21,6 +21,7 @@ from application.models import (  # noqa: F401
     ApplicationTemplateReleaseRecord,
     ApplicationVersionOntologyBindingRecord,
     ApplicationVersionRecord,
+    ApplicationWorkspaceRecord,
 )
 from artifact.models import ArtifactRecord  # noqa: F401
 from authorization.models import (  # noqa: F401
@@ -48,6 +49,7 @@ from dataset.models import (  # noqa: F401
     PipelineTaskRecord,
     PipelineVersionRecord,
 )
+from datasource.models import DataSourceGrantRecord, DataSourceRecord  # noqa: F401
 from department.models import DepartmentRecord  # noqa: F401
 from group.models import GroupMemberRecord, GroupRecord  # noqa: F401
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord  # noqa: F401
@@ -94,6 +96,7 @@ from ontology_runtime.models import (  # noqa: F401
     OntologyMappingSourceRecord,
     OntologyNotificationRecord,
     OntologyObjectInstanceRecord,
+    OntologySentinelCdcRecord,
     OntologySentinelEventRecord,
     OntologySentinelFiringRecord,
     OntologySentinelMatchRecord,

@@ -70,7 +70,7 @@ _READ_ONLY_COMMANDS: frozenset[str] = frozenset(
 _VERIFY_COMMANDS: frozenset[str] = frozenset(
     {
         "uv", "python", "python3", "pytest", "ruff", "mypy", "pyright",
-        "alembic", "node", "npm", "npx", "pnpm", "yarn", "bun", "tsc",
+        "alembic", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "tsc",
         "eslint", "prettier", "go", "cargo", "make", "bash", "sh", "timeout",
         "mktemp",
     }

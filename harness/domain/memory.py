@@ -23,16 +23,9 @@ class TurnRef:
 
 @dataclass(frozen=True)
 class MemoryRecall:
-    """一次召回的结果，按放进 Context 的位置分成两部分；同一回合重复召回结果相同。
+    """本轮选中的记忆正文，只作为用户消息的临时前缀，不写入历史和系统指令。"""
 
-    instruction 拼进系统指令末段（Context.instruction 的最后一块，按回合冻结、回合内不变），
-    内置实现是记忆目录（rendered_catalog）。message_prefix 拼在本轮起始的用户消息前面
-    （Context.messages），只进请求副本、不改写已落库的消息，内置实现是选中的记忆正文
-    （rendered_memories）。None 或空串都表示这部分没有内容，实现原样返回，调用方不做归一。
-    """
-
-    instruction: str | None = None
-    message_prefix: str | None = None
+    message_prefix: str
 
 
 @dataclass(frozen=True)

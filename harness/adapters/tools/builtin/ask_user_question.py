@@ -10,9 +10,8 @@ AskUserQuestionInput = AskUserQuestionRequestPayload
 class AskUserQuestionTool(PydanticTool):
     name = "AskUserQuestion"
     description = (
-        "Ask the user 1-4 multiple-choice questions to clarify requirements, preferences, "
-        "trade-offs, or decisions. Users may also provide a custom answer. In plan mode, "
-        "use ExitPlanMode rather than this tool to request plan approval."
+        "提出 1 至 4 个选择题，澄清需要用户决定的需求或取舍。用户也可自填答案。"
+        "放在本批末尾，答复后再生成后续调用。规划模式的退出必须通过专门的计划审批。"
     )
     input_model = AskUserQuestionInput
     # 控制平面能力，只属于主 Agent/Orchestrator；不经执行路径而是挂起等人，重放策略取默认 never。

@@ -87,7 +87,15 @@ class HostSandboxDriver:
 
     # ---- 生命周期 ----
 
+    async def ensure_volume(self, volume_id: str, *, create: bool) -> None:
+        raise SandboxUnsupported("host 驱动不支持持久卷")
+
+    async def destroy_volume(self, volume_id: str) -> None:
+        raise SandboxUnsupported("host 驱动不支持持久卷")
+
     async def create(self, spec: SandboxSpec, *, from_snapshot: str | None = None) -> SandboxRef:
+        if spec.volume_id is not None:
+            raise SandboxUnsupported("host 驱动不支持挂载持久卷")
         if from_snapshot is not None:
             raise SandboxUnsupported("host 驱动不支持从快照恢复")
         external_id = uuid4().hex
@@ -108,6 +116,9 @@ class HostSandboxDriver:
         if not exists:
             raise SandboxGone(f"沙箱目录已不存在: {ref.external_id}")
         return ref
+
+    async def resume_workspace(self, ref: SandboxRef) -> SandboxRef:
+        raise SandboxUnsupported("host 驱动不支持持久卷")
 
     async def destroy(self, ref: SandboxRef) -> None:
         base = self._dir(ref.external_id)
@@ -130,7 +141,9 @@ class HostSandboxDriver:
     async def update_egress(self, ref: SandboxRef, egress: EgressPolicy) -> None:
         raise SandboxUnsupported("host 驱动不支持出口策略")
 
-    async def inventory(self, labels: Mapping[str, str]) -> list[SandboxInventoryItem]:
+    async def inventory(
+        self, labels: Mapping[str, str], *, include_unknown: bool = False
+    ) -> list[SandboxInventoryItem]:
         def scan() -> list[SandboxInventoryItem]:
             items: list[SandboxInventoryItem] = []
             if not self._root.is_dir():

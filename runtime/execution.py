@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID
@@ -29,7 +30,7 @@ from runtime.operations.admission import Admitted
 from runtime.operations.interaction import stop_waiting_turn
 from session.models import SessionTurnRecord
 from session.service import ClientInputReplay, SessionService, TurnLaunch, TurnTermination
-from team.models import TeamActivationRecord
+from team.models import ACTIVATION_ACTIVE_STATUSES, TeamActivationRecord
 
 logger = logging.getLogger(__name__)
 LOCAL_STOP_TIMEOUT_SECONDS = 5.0
@@ -93,17 +94,51 @@ class _Execution:
     bus: RunStreamBus | None = None
     cancel_requested: bool = False
     finishing: bool = False
+    resume_wake: WakeHint | None = None
 
 
 _executions: dict[UUID, _Execution] = {}
 _shutting_down = False
 _execution_slots = asyncio.Semaphore(settings.run_max_local_executions)
+_slot_holders: set[asyncio.Task[None]] = set()
 _pending_wakes: ContextVar[list[WakeHint] | None] = ContextVar("pending_wakes", default=None)
 _committed_wakes: ContextVar[list[WakeHint] | None] = ContextVar("committed_wakes", default=None)
 _pending_after_commit: ContextVar[list[Callable[[], Awaitable[None]]] | None] = ContextVar(
     "pending_after_commit",
     default=None,
 )
+
+
+@asynccontextmanager
+async def _hold_execution_slot() -> AsyncIterator[None]:
+    """按实际任务跟踪持槽状态，避免子任务继承负责人的释放权。"""
+    task = asyncio.current_task()
+    assert task is not None
+    await _execution_slots.acquire()
+    _slot_holders.add(task)
+    try:
+        yield
+    finally:
+        if task in _slot_holders:
+            _slot_holders.remove(task)
+            _execution_slots.release()
+
+
+@asynccontextmanager
+async def release_execution_slot() -> AsyncIterator[None]:
+    """负责人等队友时让出执行槽。取消时直接收尾，不必排在仍在执行的队友之后。"""
+    task = asyncio.current_task()
+    if task is None or task not in _slot_holders:
+        yield
+        return
+    _slot_holders.remove(task)
+    _execution_slots.release()
+    try:
+        yield
+    finally:
+        if not task.cancelling():
+            await _execution_slots.acquire()
+            _slot_holders.add(task)
 
 
 async def launch_turn_execution(
@@ -148,7 +183,7 @@ def defer_after_commit(action: Callable[[], Awaitable[None]]) -> None:
 
 
 async def commit_tool_batch(db: AsyncSession) -> None:
-    """提交已完成的主线工具批次，保留其唤醒提示直到回合收尾。"""
+    """提交当前执行已完成的批次，保留其唤醒提示直到执行收尾。"""
     try:
         await db.commit()
     except AgentException as exc:
@@ -171,6 +206,13 @@ async def dispatch_wakes(wakes: Iterable[WakeHint]) -> None:
     harness = default_harness()
     starter = harness.team_runtime()
     for hint in wakes:
+        if hint.kind == "turn":
+            previous = _executions.get(hint.run_id)
+            if previous is not None and previous.task is not None and not previous.task.done():
+                # 审批沿用同一个回合 ID。先让旧执行写完终态，再按数据库状态认领续跑。
+                # 唤醒也可能来自旧执行本身，不能在这里等待它或提前把 queued 改为 running。
+                previous.resume_wake = hint
+                continue
         try:
             async with AsyncSessionLocal() as db:
                 if hint.kind == "turn":
@@ -255,7 +297,29 @@ def admitted_handle(admitted: Admitted | ClientInputReplay) -> ExecutionHandle:
 
 def _on_done(execution: _Execution, task: asyncio.Task[None]) -> None:
     if _executions.get(execution.run_id) is execution:
+        if (
+            task.cancelled()
+            and not execution.finishing
+            and execution.offset_model is TeamActivationRecord
+        ):
+            # 首次调度前就被取消时，协程的 finally 没有机会执行。保留任务引用直至补偿结束。
+            execution.finishing = True
+            execution.task = asyncio.create_task(
+                _recover_activation(execution, cancelled=True),
+                name=f"stop-activation:{execution.run_id}",
+            )
+            execution.task.add_done_callback(lambda done: _on_done(execution, done))
+            return
         _executions.pop(execution.run_id, None)
+        if (
+            execution.resume_wake is not None
+            and not _shutting_down
+            and not execution.cancel_requested
+        ):
+            asyncio.create_task(
+                dispatch_wakes((execution.resume_wake,)),
+                name=f"resume-turn:{execution.run_id}",
+            )
     if task.cancelled():
         return
     exc = task.exception()
@@ -269,6 +333,20 @@ def _on_done(execution: _Execution, task: asyncio.Task[None]) -> None:
 
 
 async def _run(
+    execution: _Execution,
+    body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
+) -> None:
+    try:
+        await _run_with_events(execution, body)
+    except (asyncio.CancelledError, Exception) as exc:
+        # 事件流尚未初始化就被取消时，也要结束已经转入 running 的激活。
+        if execution.offset_model is TeamActivationRecord:
+            execution.finishing = True
+            await _recover_activation(execution, cancelled=isinstance(exc, asyncio.CancelledError))
+        raise
+
+
+async def _run_with_events(
     execution: _Execution,
     body: Callable[[RunStreamBus, AsyncSession], Awaitable[None]],
 ) -> None:
@@ -291,7 +369,8 @@ async def _run(
     )
     execution.bus = bus
     failure_event = execution.failure_event
-    status = None if failure_event is not None else "failed"
+    activation = execution.offset_model is TeamActivationRecord
+    status = None if activation or failure_event is not None else "failed"
     cancelled = False
     pending_wakes: list[WakeHint] = []
     wake_token = _pending_wakes.set(pending_wakes)
@@ -301,7 +380,7 @@ async def _run(
     after_commit_token = _pending_after_commit.set(pending_after_commit)
     committed = False
     try:
-        async with _execution_slots:
+        async with _hold_execution_slot():
             try:
                 async with AsyncSessionLocal() as db:
                     await bus.emit(RunEvent.run_started(run_key, execution.session_id))
@@ -369,6 +448,9 @@ async def _run(
                         logger.exception("回合已提交，后台任务派发未确认，运行 ID=%s", run_key)
                     committed = True
                     status = await _run_status(db, execution.run_id)
+                    if not activation and status == "queued":
+                        # 审批可能赶在提交后的状态读取之前。这里结束的是上一次挂起的执行。
+                        status = "awaiting_interaction"
             except Exception as exc:
                 execution.finishing = True
                 failure = database_timeout_error(exc) or exc
@@ -408,9 +490,15 @@ async def _run(
         _pending_after_commit.reset(after_commit_token)
         _pending_wakes.reset(wake_token)
         _committed_wakes.reset(committed_wake_token)
+        stopped = cancelled or execution.cancel_requested
+        if activation and (status is None or status in ACTIVATION_ACTIVE_STATUSES):
+            status = await stop_activation_execution(execution.run_id, cancelled=stopped)
         await bus.close()
-        if status is not None and not cancelled and not execution.cancel_requested:
-            event = RunEvent.run_end(run_key, run_end_status(status))
+        # 回合由取消接口另写终态，激活只有当前执行负责收尾。
+        if status is not None and (activation or not stopped):
+            event = RunEvent.run_end(
+                run_key, run_end_status(status), cancelled=stopped and status == "interrupted"
+            )
             try:
                 await bus.write_terminal(event)
                 await store.expire(run_key, settings.run_stream_ttl_seconds)
@@ -431,6 +519,36 @@ async def _run(
             "后台执行已结束",
             extra={"run_id": run_key, "status": status, "cancelled": cancelled},
         )
+
+
+async def _recover_activation(execution: _Execution, *, cancelled: bool) -> None:
+    """事件流初始化前失败或取消，已通知的订阅者也应收到终态。"""
+    status = await stop_activation_execution(execution.run_id, cancelled=cancelled)
+    if execution.bus is None and status in ("failed", "interrupted"):
+        event = RunEvent.run_end(
+            str(execution.run_id), status, cancelled=cancelled and status == "interrupted",
+        )
+        await _write_detached_end(TeamActivationRecord, execution.run_id, event, ())
+
+
+async def stop_activation_execution(activation_id: UUID, *, cancelled: bool) -> str | None:
+    """执行会话已经退出，另开事务回收未完成的激活，提交后再唤醒普通邮箱收件人。"""
+    from team.service import TeamService
+
+    try:
+        async with AsyncSessionLocal.begin() as db:
+            team = TeamService(db)
+            wakes = await team.stop_activation(activation_id, cancelled=cancelled)
+            state = await team.get_activation_execution(activation_id)
+        if wakes:
+            await dispatch_wakes(wakes)
+        return state.status if state is not None else None
+    except Exception:
+        logger.exception(
+            "持久化队友激活异常终态失败",
+            extra={"activation_id": str(activation_id), "cancelled": cancelled},
+        )
+        return None
 
 
 async def _finish_failed_turn(
@@ -510,18 +628,25 @@ async def write_detached_run_end(
         run_end_status(termination.status),
         cancelled=cancelled,
     )
-    store = get_run_event_store()
-    offsets = _DatabaseOffsetSource(SessionTurnRecord, run_id)
+    await _write_detached_end(SessionTurnRecord, run_id, event, closing)
+
+
+async def _write_detached_end(
+    model: type[SessionTurnRecord] | type[TeamActivationRecord],
+    run_id: UUID,
+    event: RunEvent,
+    closing: tuple[BusEvent, ...],
+) -> None:
+    """回合和激活各自在自己的运行记录上分配、保存补发的终态序号。"""
+    run_key = str(run_id)
+    offsets = _DatabaseOffsetSource(model, run_id)
     try:
+        store = get_run_event_store()
         for item in (*closing, event):
             item.sequence = await offsets.take()
             await store.append(run_key, json.dumps(item.to_dict(), ensure_ascii=False))
         await store.expire(run_key, settings.run_stream_ttl_seconds)
-        await _persist_last_event_offset(
-            SessionTurnRecord,
-            run_id,
-            offsets.reserved_through,
-        )
+        await _persist_last_event_offset(model, run_id, offsets.reserved_through)
     except Exception:
         logger.exception("补写 Run 终态事件失败", extra={"run_id": run_key})
 
@@ -553,8 +678,10 @@ async def cancel_turn(
         execution = None
     if execution is not None and execution.task is not None and not execution.task.done():
         # 开始收尾后由数据库决定停止请求是否还能生效，避免打断已提交的后继唤醒。
-        if not execution.finishing:
+        if not execution.finishing or execution.resume_wake is not None:
+            # 若审批后还在等旧执行结束，先阻止完成回调抢在停止事务之前认领同一回合。
             execution.cancel_requested = True
+        if not execution.finishing:
             execution.task.cancel()
         await asyncio.wait({execution.task}, timeout=LOCAL_STOP_TIMEOUT_SECONDS)
 
@@ -586,14 +713,24 @@ def stop_accepting_executions() -> None:
 
 async def shutdown_executions(timeout: float = LOCAL_STOP_TIMEOUT_SECONDS) -> None:
     """取消本进程尚未完成的后台执行。"""
-    tasks: list[asyncio.Task[None]] = []
+    tasks: set[asyncio.Task[None]] = set()
     for execution in _executions.values():
         if execution.task is not None and not execution.task.done():
-            execution.cancel_requested = True
-            execution.task.cancel()
-            tasks.append(execution.task)
+            if not execution.finishing or execution.offset_model is SessionTurnRecord:
+                execution.cancel_requested = True
+                execution.task.cancel()
+            tasks.add(execution.task)
     if tasks:
+        deadline = asyncio.get_running_loop().time() + timeout
         await asyncio.wait(tasks, timeout=timeout)
+        # 首次调度前取消会在完成回调里创建补偿任务，关闭数据库前需在剩余时限内等它提交。
+        pending = [
+            run.task for run in _executions.values()
+            if run.finishing and run.task is not None and run.task not in tasks
+        ]
+        if pending:
+            remaining = max(0, deadline - asyncio.get_running_loop().time())
+            await asyncio.wait(pending, timeout=remaining)
         logger.info("进程退出，已停止本地后台执行", extra={"count": len(tasks)})
 
 

@@ -85,22 +85,24 @@ async def test_provider(
 
 @router.post("/providers/detect-context", response_model=ApiResponse[dict[str, Any]])
 async def detect_context(
+    db: DatabaseSession,
     payload: ModelProbeRequest,
     request: Request,
     user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.detect_context(workspace_id, payload), request)
+    return ok(await actions.detect_context(db, workspace_id, payload), request)
 
 
 @router.post("/providers/detect-reasoning", response_model=ApiResponse[dict[str, Any]])
 async def detect_reasoning(
+    db: DatabaseSession,
     payload: ModelProbeRequest,
     request: Request,
     user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
 ):
-    return ok(await actions.detect_reasoning(workspace_id, payload), request)
+    return ok(await actions.detect_reasoning(db, workspace_id, payload), request)
 
 
 @router.get("/roles", response_model=ApiResponse[list[ModelRoleResponse]])

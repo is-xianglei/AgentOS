@@ -10,15 +10,19 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from core.wake import WakeHint
 from database.tasks import defer_task
 from harness.domain.sandbox import (
     CommandState,
     OutputCursor,
     SandboxCapacityExceeded,
+    SandboxRef,
+    SandboxSpec,
+    SandboxUser,
     render_notice,
 )
-from harness.domain.tool import ToolCallKey
+from harness.domain.tool import ToolCaller, ToolCallKey
 from sandbox.models import (
     COMMAND_RUNNING_STATES,
     SandboxCommandRecord,
@@ -35,6 +39,7 @@ from sandbox.schemas import (
     SandboxBinding,
     SandboxClaim,
     SandboxCleanup,
+    VerificationCommand,
     WatchedCommand,
 )
 from workspace.service import WorkspaceService
@@ -101,6 +106,12 @@ def _command_row(record: SandboxCommandRecord, *, created: bool = False) -> Comm
         finished_at=record.finished_at,
         created=created,
     )
+
+
+def _command_notice(record: SandboxCommandRecord) -> CommandNotice:
+    finished_at = record.finished_at or record.started_at
+    content = render_notice(_command_row(record).view())
+    return CommandNotice(record.id, finished_at, content)
 
 
 def _apply_outcome(record: SandboxCommandRecord, outcome: CommandOutcome) -> None:
@@ -239,6 +250,59 @@ class SandboxService:
 
     # ---- 命令账本 ----
 
+    async def record_verification(
+        self,
+        session_id: UUID,
+        workspace_id: UUID,
+        user_id: UUID,
+        ref: SandboxRef,
+        spec: SandboxSpec,
+        commands: list[VerificationCommand],
+    ) -> None:
+        """只保留已结束的独立验收命令。审计行不参与会话绑定、命令看护或沙箱复用。"""
+        if not commands:
+            return
+        sandbox = SandboxRecord(
+            session_id=session_id,
+            workspace_id=workspace_id,
+            user_id=user_id,
+            driver=ref.driver,
+            external_id=ref.external_id,
+            template_ref=spec.template_ref,
+            spec_hash=spec.fingerprint(),
+            state="released",
+        )
+        await self.repo.add_sandbox(sandbox)
+        for item in commands:
+            view = item.view
+            if not view.state.terminal or view.background:
+                raise ValueError("独立验收仅允许已结束的前台命令")
+            record = SandboxCommandRecord(
+                id=view.command_id,
+                sandbox_id=sandbox.id,
+                session_id=session_id,
+                user_id=user_id,
+                run_id=item.call.run_id,
+                caller_key=item.call.caller_key,
+                tool_use_id=item.call.tool_use_id,
+                command=view.command,
+                cwd=item.cwd,
+                run_as=SandboxUser.AGENT_RO.value,
+                timeout_seconds=view.timeout_seconds,
+                state=view.state.value,
+                exit_code=view.exit_code,
+                stop_reason=view.stop_reason,
+                stdout_tail=view.stdout,
+                stderr_tail=view.stderr,
+                omitted_bytes=view.omitted_bytes,
+                stdout_offset=view.cursor.stdout,
+                stderr_offset=view.cursor.stderr,
+                started_at=item.started_at,
+                finished_at=item.finished_at,
+                watch_after=item.finished_at,
+            )
+            await self.repo.add_command(record)
+
     async def open_command(self, spec: CommandOpen) -> CommandRow:
         """按账本键复用命令，沙箱行锁串行化同一会话的登记和配额核对。"""
         call = spec.call
@@ -338,6 +402,21 @@ class SandboxService:
         if record is None or record.session_id != session_id:
             return None
         return _command_row(record)
+
+    async def call_commands(
+        self, session_id: UUID, caller: ToolCaller, tool_use_ids: tuple[str, ...],
+    ) -> dict[str, CommandRow]:
+        """同一批次的命令按工具调用 ID 对齐，缺失行留给调用方判断。"""
+        if not tool_use_ids:
+            return {}
+        records = await self.repo.list_call_commands(
+            session_id, caller.run_id, caller.caller_key, tool_use_ids,
+        )
+        commands = {}
+        for record in records:
+            assert record.tool_use_id is not None
+            commands[record.tool_use_id] = _command_row(record)
+        return commands
 
     async def command_by_id(self, command_id: UUID) -> CommandRow | None:
         record = await self.repo.get_command(command_id)
@@ -451,15 +530,50 @@ class SandboxService:
         limit: int,
     ) -> list[CommandNotice]:
         """锁住待认领的通知（按完成先后），交回渲染所需的值；调用方随入史调用 consume_notices。"""
-        notices: list[CommandNotice] = []
-        for record in await self.repo.pending_notices(session_id, recipient, limit):
-            finished_at = record.finished_at or record.started_at
-            content = render_notice(_command_row(record).view())
-            notices.append(CommandNotice(record.id, finished_at, content))
-        return notices
+        records = await self.repo.pending_notices(session_id, recipient, limit)
+        return [_command_notice(record) for record in records]
 
     async def has_pending_notice(self, session_id: UUID, recipient: str) -> bool:
         return await self.repo.has_pending_notice(session_id, recipient)
+
+    async def notices_for_lead_switch(self, session_id: UUID) -> list[CommandNotice]:
+        """切换默认执行对象前锁住全部待领取通知，交给会话域在同一事务内入史。"""
+        states = await self.repo.open_command_states(session_id, LEAD_RECIPIENT)
+        if not states:
+            return []
+        if any(state in COMMAND_RUNNING_STATES for state in states.values()):
+            raise AgentException.message(
+                "主 Agent 仍有后台命令在执行，请等待完成后再切换默认执行对象",
+                status_code=409,
+                error_code="sandbox_busy",
+            )
+        # 不能在会话锁内等待正在接收通知的回合。跳过被锁行后核对快照，缺任何一条都拒绝切换。
+        records = await self.repo.pending_notices(
+            session_id, LEAD_RECIPIENT, limit=None, skip_locked=True
+        )
+        if states.keys() != {record.id for record in records}:
+            raise AgentException.message(
+                "后台命令完成通知正在处理，请稍后再切换默认执行对象",
+                status_code=409,
+                error_code="sandbox_busy",
+            )
+        return [_command_notice(record) for record in records]
+
+    async def notices_for_team_switch(self, session_id: UUID) -> dict[str, list[CommandNotice]]:
+        """成员锁内核对旧名单的通知，避免后台命令完成时唤醒同名新成员。"""
+        commands = await self.repo.open_team_notifications(session_id, TEAMMATE_RECIPIENT_PREFIX)
+        notices: dict[str, list[CommandNotice]] = {}
+        for command in commands:
+            if command.state in COMMAND_RUNNING_STATES:
+                raise AgentException.message(
+                    "队友仍有后台命令在执行，请等待完成后再切换团队",
+                    status_code=409,
+                    error_code="team_busy",
+                )
+            assert command.recipient is not None
+            name = command.recipient.removeprefix(TEAMMATE_RECIPIENT_PREFIX)
+            notices.setdefault(name, []).append(_command_notice(command))
+        return notices
 
     async def consume_notices(self, command_ids: list[UUID], turn_id: UUID | None) -> None:
         """认领即入史：通知标 consumed 并记下认领它的回合（队友激活时为 None）。"""
