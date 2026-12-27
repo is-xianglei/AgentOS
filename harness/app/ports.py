@@ -216,9 +216,7 @@ class ModelUsageContext:
 class ModelSettings:
     """一次模型调用的参数，按调用传入，客户端实例上不保存任何可变调用状态。
 
-    effort 为 None 表示用端点默认的思考配置：.env 端点沿用 {provider}_thinking_*，
-    工作区端点没有独立的默认开关，按 fast 处理。max_tokens 为 None 时流式调用取
-    llm_default_max_tokens，结构化调用取 STRUCTURED_DEFAULT_MAX_TOKENS。
+    effort 为 None 表示使用工作区端点默认思考配置。max_tokens 为空时客户端使用内部保护上限。
     timeout 为 None 表示沿用客户端构造时的 SDK 超时。
     """
 
@@ -319,7 +317,7 @@ class ModelClient(ABC):
 class ResolvedModel:
     """模型解析结果：可调用的客户端，加上本场景的默认调用参数。
 
-    provider_record_id 为工作区模型配置 ID，走 .env 时为 None；工作区端点自带模型名，
+    provider_record_id 为工作区模型配置 ID；工作区端点自带模型名，
     调用方据此不再用 Agent 或会话上的模型名覆盖。容量按每次调用的实际模型名查询。
     """
 
@@ -360,7 +358,7 @@ class SessionModelOptions(Protocol):
 
 
 class ModelResolver(Protocol):
-    """按场景与会话解析模型：先查工作区模型配置，查不到再用 .env 的全局 provider。
+    """按场景与会话解析工作区模型配置。
 
     工作区配置查询复用调用方的异步会话；客户端构造在查询完成后进行。
     """
@@ -375,7 +373,7 @@ class ModelResolver(Protocol):
         provider_id: UUID | None = None,
         effort: Effort | None = None,
     ) -> ResolvedModel:
-        """显式指定 provider 与思考强度解析；workspace_id 为 None 时直接走 .env。"""
+        """显式指定 provider 与思考强度解析；缺少工作区时抛出中文业务错误。"""
         ...
 
     async def for_session(
@@ -394,7 +392,7 @@ class ModelResolver(Protocol):
         model: str | None,
         provider_id: UUID | None,
     ) -> ResolvedModel:
-        """按后台任务入队时冻结的模型解析：旧任务只存了 .env 模型名，不迁往后来新增的数据库端点。"""
+        """按后台任务入队时冻结的工作区模型解析。"""
         ...
 
 

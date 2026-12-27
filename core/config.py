@@ -35,67 +35,13 @@ class Settings(BaseSettings):
     bootstrap_admin_email: EmailStr = "admin@example.com"
     bootstrap_admin_username: str = Field(default="admin", min_length=3, max_length=64)
 
-    # --- LLM Provider 全局开关 -----------------------------------------------
-    # 工作区数据库没有可用模型时才使用环境配置；启动不要求声明环境模型。
-    # 回退时Provider、密钥或模型无效，create_model_client()抛中文AgentException。
-    llm_provider: str | None = None  # "anthropic" | "openai"
-
-    # --- LLM(Anthropic) -----------------------------------------------------
-    anthropic_base_url: str | None = None
-    anthropic_api_key: str | None = None
-    anthropic_model: str | None = None  # provider 主模型,所有场景的回落终点
-    anthropic_max_retries: int = 2  # SDK 内置重试次数(429/5xx/网络超时,指数退避)
-    anthropic_timeout_seconds: float | None = None  # None 表示交给 SDK 自动计算
-    # 场景覆盖(可选,留空回落 anthropic_model)。字段名必须满足工厂的拼接规则
-    # {provider}_{scenario}_model,见 harness/adapters/models/factory.py 的 _resolve_model()。
-    anthropic_agent_model: str | None = None
-    anthropic_subagent_model: str | None = None  # 未声明模型的 SubAgent 类型的兜底
-    anthropic_subagent_fast_model: str | None = None  # Explore 用,速度优先档位
-    anthropic_compact_model: str | None = None
-    anthropic_memory_selector_model: str | None = None
-    anthropic_memory_extractor_model: str | None = None
-    anthropic_memory_dream_model: str | None = None
-    anthropic_workflow_model: str | None = None  # Workflow 编排的汇总/路由 LLM 调用
-    # 扩展思考。默认关:开启会改变成本与延迟,需显式选择。
-    anthropic_thinking_enabled: bool = False
-    # 思考预算,仅 anthropic_thinking_enabled=True 时生效;
-    # Anthropic 要求 >= 1024 且 < max_tokens。
-    anthropic_thinking_budget_tokens: int = 4096
-
-    # --- LLM(OpenAI) ---------------------------------------------------------
-    # 回退环境且llm_provider="openai"时密钥与主模型必填；场景覆盖语义同Anthropic。
-    openai_api_key: str | None = None
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str | None = None  # provider 主模型,所有场景的回落终点
-    openai_max_retries: int = 2
-    openai_timeout_seconds: float | None = None  # None 表示交给 SDK 自动计算
-    openai_agent_model: str | None = None
-    openai_subagent_model: str | None = None
-    openai_subagent_fast_model: str | None = None
-    openai_compact_model: str | None = None
-    openai_memory_selector_model: str | None = None
-    openai_memory_extractor_model: str | None = None
-    openai_memory_dream_model: str | None = None
-    openai_workflow_model: str | None = None
-    # 思考模式。DeepSeek 私有扩展(extra_body.thinking),默认关:
-    # 发给标准 OpenAI 端点会被拒,默认关保证既有部署行为零变化。
-    openai_thinking_enabled: bool = False
-    # 思考努力档位,仅 openai_thinking_enabled=True 且非空时随请求下发。
-    openai_reasoning_effort: str | None = None
-
-    # --- LLM 调用通用配置 ----------------------------------------------------
+    # --- 模型服务 ------------------------------------------------------------
     # 各进程共享的工作区模型密钥加密配置，独立于 JWT 和上游凭据。
     model_encryption_key: SecretStr | None = None
     llm_probe_max_tokens: int = Field(default=128, ge=1)
-    llm_default_max_tokens: int = 131072  # 流式调用的 max_tokens
-    llm_memory_selector_max_tokens: int = 256
-    llm_memory_extractor_max_tokens: int = 4096
-    llm_memory_dream_max_tokens: int = 8192
     max_tool_iterations: int = 50  # 工具调用上限,防止模型在工具循环里无限调用
 
     # --- SubAgent ------------------------------------------------------------
-    # 模型档位配置已并入 LLM provider 组({provider}_subagent_model 等),
-    # 解析优先级见 harness/adapters/models/factory.py 的 resolve_subagent_model() 与 _resolve_model()。
     # ReAct 轮次上限,按类型分档。verification 须跑构建+测试+lint+对抗探测。
     subagent_max_rounds: int = 6
     subagent_plan_max_rounds: int = 12
@@ -282,8 +228,7 @@ class Settings(BaseSettings):
     datasource_encryption_key: SecretStr | None = None
 
     # --- 长期 Memory -----------------------
-    # Selector/Extractor/Dream 的模型配置已并入 LLM provider 组
-    # ({provider}_memory_selector_model 等),由 harness/adapters/models/factory.py 统一解析。
+    # Selector/Extractor/Dream 的模型和输出上限由工作区模型管理配置。
     memory_selector_timeout_seconds: float = 5.0
     memory_selector_query_max_chars: int = 12_000
     memory_recall_max_items: int = 5
@@ -352,14 +297,6 @@ class Settings(BaseSettings):
         if not self.jwt_refresh_cookie_path.startswith("/"):
             raise ValueError("AGENTOS_JWT_REFRESH_COOKIE_PATH 必须以 / 开头")
         return self
-
-    @field_validator("anthropic_timeout_seconds", "openai_timeout_seconds", mode="before")
-    @classmethod
-    def _empty_timeout_to_none(cls, value: object) -> object:
-        """.env 留空的键会被读成空串,归一成 None(交给 SDK 自动计算超时)。"""
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
 
     @field_validator("minio_bucket")
     @classmethod

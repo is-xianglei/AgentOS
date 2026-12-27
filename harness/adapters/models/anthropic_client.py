@@ -21,7 +21,6 @@ from anthropic import (
 from anthropic.types import MessageParam, TextBlockParam, ToolChoiceToolParam, ToolParam
 from pydantic import BaseModel, ValidationError
 
-from core.config import settings as app_settings
 from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
@@ -66,28 +65,7 @@ _STRUCTURED_TOOL_NAME = "emit_structured_output"
 
 # Anthropic 对思考预算的硬下限,低于此值 API 直接报错。
 _MIN_THINKING_BUDGET = 1024
-
-
-def _thinking_param() -> dict[str, Any] | NotGiven:
-    """按配置产出 messages.stream() 的 thinking 参数,关闭时返回 NOT_GIVEN。
-
-    显式传 None 会被 SDK 当作有效取值下发,故沿用超时处的 NOT_GIVEN 写法。
-    预算越界当场抛中文异常而不夹取:静默夹取会让实际思考深度与配置不符,
-    成本与效果都对不上账。
-    """
-    if not app_settings.anthropic_thinking_enabled:
-        return NOT_GIVEN
-    budget = app_settings.anthropic_thinking_budget_tokens
-    if not _MIN_THINKING_BUDGET <= budget < app_settings.llm_default_max_tokens:
-        raise AgentException.message(
-            "思考预算配置越界",
-            {
-                "budget_tokens": budget,
-                "min": _MIN_THINKING_BUDGET,
-                "max_tokens": app_settings.llm_default_max_tokens,
-            },
-        )
-    return {"type": "enabled", "budget_tokens": budget}
+_DEFAULT_MAX_OUTPUT_TOKENS = 131072
 
 
 # redacted_thinking 归到 THINKING:它是被加密的思考块,对外协议语义与思考一致,
@@ -393,12 +371,11 @@ class AnthropicClient(ModelClient):
     ) -> None:
         """只接收端点配置；思考强度与输出上限经 ModelSettings 按调用传入。
 
-        reasoning_levels 为 None 表示 .env 端点：未指定思考强度时沿用 anthropic_thinking_*；
-        工作区端点由 builder 传入已收敛的档位映射表，thinking_budget_tokens 是其整数档位缺省时的预算。
+        工作区端点由 builder 传入已收敛的档位映射表，thinking_budget_tokens 是整数档位缺省时的预算。
         """
         self.model = model
-        self.api_key = api_key or app_settings.anthropic_api_key
-        self.base_url = base_url or app_settings.anthropic_base_url
+        self.api_key = api_key or ""
+        self.base_url = base_url or "https://api.anthropic.com"
         self.capacity = ModelCapacityReader("anthropic", (self.base_url, self.api_key))
         self.max_retries = max_retries
         self.timeout = timeout
@@ -408,12 +385,8 @@ class AnthropicClient(ModelClient):
     def _thinking_kwargs(self, effort: Effort | None, max_tokens: int) -> dict[str, Any]:
         """按本次思考强度产出流式与结构化共用的思考参数，严格验证预算和输出上限。"""
         level = resolve_level(self.reasoning_levels, effort)
-        # .env 端点未指定思考强度时沿用环境配置。
         if level is None:
-            thinking = _thinking_param()
-            if isinstance(thinking, dict) and thinking["budget_tokens"] >= max_tokens:
-                raise AgentException.message("Anthropic 思考预算须小于本次最大输出长度")
-            return {"thinking": thinking}
+            return {"thinking": {"type": "disabled"}}
         if not level.enabled:
             return {"thinking": {"type": "disabled"}}
         # 字符串档位走自适应思考,档位经 output_config.effort 下发。
@@ -426,7 +399,7 @@ class AnthropicClient(ModelClient):
         budget = (
             level.value
             or self.thinking_budget_tokens
-            or app_settings.anthropic_thinking_budget_tokens
+            or 4096
         )
         if not _MIN_THINKING_BUDGET <= budget < max_tokens:
             raise AgentException.message(
@@ -438,7 +411,7 @@ class AnthropicClient(ModelClient):
         """结构化输出在思考预算之外保留请求的结果空间。"""
         level = resolve_level(self.reasoning_levels, effort)
         if level is None:
-            enabled = app_settings.anthropic_thinking_enabled
+            enabled = False
         else:
             enabled = level.enabled
         if not enabled:
@@ -450,9 +423,9 @@ class AnthropicClient(ModelClient):
         budget = (
             effort_budget
             or self.thinking_budget_tokens
-            or app_settings.anthropic_thinking_budget_tokens
+            or 4096
         )
-        return min(requested + budget, app_settings.llm_default_max_tokens)
+        return min(requested + budget, _DEFAULT_MAX_OUTPUT_TOKENS)
 
     @property
     def provider(self) -> str:
@@ -585,7 +558,7 @@ class AnthropicClient(ModelClient):
     ) -> int | None:
         """独立统计完整的 Messages 输入，供生成预算和多模态预览复用。"""
         model_id = settings.require_model_id()
-        max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
+        max_tokens = settings.max_tokens or _DEFAULT_MAX_OUTPUT_TOKENS
         thinking = self._thinking_kwargs(settings.effort, max_tokens)
         options = {key: value for key, value in thinking.items() if value is not NOT_GIVEN}
         request = {"model": model_id, **self._encode_context(context), **options}
@@ -624,7 +597,7 @@ class AnthropicClient(ModelClient):
         """
         effective_timeout = settings.timeout if settings.timeout is not None else self.timeout
         model = settings.require_model_id()
-        max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
+        max_tokens = settings.max_tokens or _DEFAULT_MAX_OUTPUT_TOKENS
         thinking = self._thinking_kwargs(settings.effort, max_tokens)
         request = {
             "max_tokens": max_tokens,

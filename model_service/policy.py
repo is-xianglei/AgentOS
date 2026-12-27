@@ -8,6 +8,26 @@ REASONING_KEYS = ("low", "medium", "high", "xhigh", "max")
 DEEPSEEK_KEYS = ("low", "high", "max")
 DEEPSEEK_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
 LEGACY_LEVELS = [{"key": key, "value": key} for key in ("medium", "high", "max")]
+MODEL_SCENARIOS = (
+    "agent",
+    "subagent",
+    "subagent_fast",
+    "compact",
+    "memory_selector",
+    "memory_extractor",
+    "memory_dream",
+    "workflow",
+)
+DEFAULT_SCENARIO_MAX_TOKENS = {
+    "agent": 131072,
+    "subagent": 131072,
+    "subagent_fast": 131072,
+    "compact": 131072,
+    "memory_selector": 256,
+    "memory_extractor": 4096,
+    "memory_dream": 8192,
+    "workflow": 131072,
+}
 
 
 def validate_reasoning_config(

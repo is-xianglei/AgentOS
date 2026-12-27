@@ -228,12 +228,13 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
     "model_service.api": {
         Permission.MODEL_MANAGE: {
             "schemas", "providers", "create_provider", "update_provider", "delete_provider",
+            "policy", "update_policy",
             "detect_models", "batch_create_providers",
             "test_provider", "detect_context", "detect_reasoning", "roles", "assign_role",
             "unassign_role",
         },
         Permission.MODEL_READ: {
-            "preferences", "update_preferences",
+            "preferences", "update_preferences", "setup_status",
         },
     },
     "ontology.api": {

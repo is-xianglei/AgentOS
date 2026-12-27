@@ -155,5 +155,32 @@ class ModelRoleResponse(BaseModel):
     provider_name: str | None = None
 
 
+class WorkspaceModelSetupStatusResponse(BaseModel):
+    ready: bool
+    can_manage: bool
+    model_count: int
+    missing: list[str]
+
+
+class WorkspaceModelPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_tokens_by_scenario: dict[str, int]
+
+    @field_validator("max_tokens_by_scenario")
+    @classmethod
+    def validate_scenarios(cls, value: dict[str, int]) -> dict[str, int]:
+        from model_service.policy import MODEL_SCENARIOS
+
+        if set(value) != set(MODEL_SCENARIOS):
+            raise ValueError("必须为每个模型场景设置输出上限")
+        if any(type(tokens) is not int or not 1 <= tokens <= 1_000_000 for tokens in value.values()):
+            raise ValueError("模型输出上限须为 1 至 1000000 的整数")
+        return value
+
+
+class WorkspaceModelPolicyResponse(BaseModel):
+    max_tokens_by_scenario: dict[str, int]
+
+
 class ModelPreferencesRequest(BaseModel):
     default_model_provider_id: UUID | None = None

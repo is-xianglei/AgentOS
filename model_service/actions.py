@@ -96,13 +96,26 @@ def validate_provider(payload: ModelProviderInput, key: str) -> None:
             "当前支持 Chat Completions 或 Anthropic 原生消息协议", status_code=400
         )
     validate_reasoning_config(payload.extra_config, payload.provider_type, payload.provider)
+    max_retries = payload.extra_config.get("max_retries", 2)
+    timeout_seconds = payload.extra_config.get("timeout_seconds")
+    max_output_tokens = payload.extra_config.get("max_output_tokens")
+    if type(max_retries) is not int or not 0 <= max_retries <= 10:
+        raise AgentException.message("模型重试次数须为 0 至 10 的整数", status_code=400)
+    if timeout_seconds is not None and (
+        type(timeout_seconds) not in {int, float} or timeout_seconds <= 0
+    ):
+        raise AgentException.message("模型请求超时须为正数", status_code=400)
+    if max_output_tokens is not None and (
+        type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 1_000_000
+    ):
+        raise AgentException.message("模型输出上限须为 1 至 1000000 的整数", status_code=400)
     if payload.extra_config.get("thinking_protocol") not in (
         None, "openai", "deepseek", "chat_template",
     ):
         raise AgentException.message("不支持该思考参数协议", status_code=400)
     if payload.provider == "anthropic":
         # Anthropic 的思考预算按 token 计，须不少于 1024 且小于单次最大输出。
-        max_tokens = settings.llm_default_max_tokens
+        max_tokens = 131072
         if "thinking_budget_tokens" in payload.extra_config:
             budget = payload.extra_config["thinking_budget_tokens"]
             if type(budget) is not int or not 1024 <= budget < max_tokens:

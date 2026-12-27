@@ -14,13 +14,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.errors import AgentException
 from database.integrity import unique_conflicts
 from model_service.credentials import decrypt_key, encrypt_key
-from model_service.models import ModelProviderRecord, ModelRoleRecord
-from model_service.policy import effective_reasoning_config, fast_capabilities, reasoning_capabilities
+from model_service.models import (
+    ModelProviderRecord,
+    ModelRoleRecord,
+    WorkspaceModelPolicyRecord,
+)
+from model_service.policy import (
+    DEFAULT_SCENARIO_MAX_TOKENS,
+    MODEL_SCENARIOS,
+    effective_reasoning_config,
+    fast_capabilities,
+    reasoning_capabilities,
+)
 from model_service.repository import ModelServiceRepository
 from model_service.schemas import (
     ModelProviderInput,
     ModelProviderResponse,
     ModelProviderUpdate,
+    WorkspaceModelPolicyRequest,
+    WorkspaceModelPolicyResponse,
+    WorkspaceModelSetupStatusResponse,
     provider_extra_config,
 )
 from user.service import UserService
@@ -205,6 +218,41 @@ class ModelService:
 
     async def list_providers(self, workspace_id: UUID) -> list[ModelProviderResponse]:
         return [public_provider(row) for row in await self.repo.list_providers(workspace_id)]
+
+    async def setup_status(self, workspace_id: UUID) -> WorkspaceModelSetupStatusResponse:
+        """按当前工作区模型配置推导首次使用所需状态。"""
+        providers = await self.repo.list_providers(workspace_id)
+        roles = await self.repo.list_roles(workspace_id)
+        active_chat_models = [
+            provider
+            for provider in providers
+            if provider.is_active and provider.provider_type == "chat"
+        ]
+        agent_provider_id = next(
+            (role.provider_id for role in roles if role.role_key == "agent"),
+            None,
+        )
+        agent_model = next(
+            (
+                provider
+                for provider in active_chat_models
+                if provider.provider_id == agent_provider_id
+            ),
+            None,
+        )
+        missing: list[str] = []
+        if not active_chat_models:
+            missing.append("active_chat_model")
+        if agent_model is None:
+            missing.append("default_chat_model")
+        elif agent_model.last_test_status != "success":
+            missing.append("verified_chat_model")
+        return WorkspaceModelSetupStatusResponse(
+            ready=not missing,
+            can_manage=False,
+            model_count=len(active_chat_models),
+            missing=missing,
+        )
 
     async def resolve_save_input(
         self,
@@ -407,6 +455,28 @@ class ModelService:
             )
         return result
 
+    async def read_policy(self, workspace_id: UUID) -> WorkspaceModelPolicyResponse:
+        record = await self.repo.get_workspace_policy(workspace_id)
+        configured = record.max_tokens_by_scenario if record is not None else {}
+        values = {
+            scenario: configured.get(scenario, DEFAULT_SCENARIO_MAX_TOKENS[scenario])
+            for scenario in MODEL_SCENARIOS
+        }
+        return WorkspaceModelPolicyResponse(max_tokens_by_scenario=values)
+
+    async def update_policy(
+        self, workspace_id: UUID, payload: WorkspaceModelPolicyRequest,
+    ) -> WorkspaceModelPolicyResponse:
+        record = await self.repo.get_workspace_policy(workspace_id)
+        if record is None:
+            record = WorkspaceModelPolicyRecord(workspace_id=workspace_id)
+            self.db.add(record)
+        record.max_tokens_by_scenario = dict(payload.max_tokens_by_scenario)
+        await self.repo.save(record)
+        return WorkspaceModelPolicyResponse(
+            max_tokens_by_scenario=dict(record.max_tokens_by_scenario),
+        )
+
     async def assign_role(
         self,
         workspace_id: UUID,
@@ -475,8 +545,8 @@ class ModelService:
     ) -> ModelProviderRecord | None:
         """按优先级选择本次使用的对话模型。
 
-        顺序：显式指定 > 用户默认（仅 agent 场景）> 场景角色指派 > agent 角色指派
-        > 工作区第一个启用的对话模型。返回 None 表示工作区没有可用配置。
+        顺序：显式指定 > 用户默认（仅 agent 场景）> 场景角色指派 > agent 角色指派。
+        返回 None 表示工作区尚未配置该场景可用的模型。
         """
         if provider_id:
             return await self.require_provider(workspace_id, provider_id, chat=True)
@@ -495,9 +565,6 @@ class ModelService:
         if target:
             return await self.require_provider(workspace_id, target, chat=True)
 
-        for row in await self.repo.list_providers(workspace_id):
-            if row.is_active and row.provider_type == "chat":
-                return row
         return None
 
     async def capabilities(self, workspace_id: UUID, user_id: UUID) -> dict[str, Any]:
@@ -593,6 +660,24 @@ async def select_model_endpoint(
     return ProviderEndpoint.of(record)
 
 
+async def select_model_endpoint_by_name(
+    db: AsyncSession,
+    workspace_id: UUID,
+    model_name: str,
+) -> ProviderEndpoint:
+    """为旧后台任务按冻结模型名解析唯一端点，不猜测同名连接。"""
+    matches = [
+        record for record in await ModelService(db).repo.list_providers(workspace_id)
+        if record.is_active and record.provider_type == "chat" and record.model_name == model_name
+    ]
+    if len(matches) != 1:
+        raise AgentException.message(
+            "后台任务冻结的模型无法唯一匹配工作区端点，请重新排队",
+            {"model_name": model_name, "matching_endpoints": len(matches)},
+        )
+    return ProviderEndpoint.of(matches[0])
+
+
 async def record_provider_test(
     db: AsyncSession, workspace_id: UUID, endpoint: ProviderEndpoint, success: bool
 ) -> None:
@@ -604,12 +689,39 @@ async def list_providers(db: AsyncSession, workspace_id: UUID) -> list[ModelProv
     return await ModelService(db).list_providers(workspace_id)
 
 
+async def read_setup_status(
+    db: AsyncSession, workspace_id: UUID,
+) -> WorkspaceModelSetupStatusResponse:
+    return await ModelService(db).setup_status(workspace_id)
+
+
 async def delete_provider(db: AsyncSession, workspace_id: UUID, provider_id: UUID) -> None:
     await ModelService(db).delete_provider(workspace_id, provider_id)
 
 
 async def list_roles(db: AsyncSession, workspace_id: UUID) -> list[dict[str, Any]]:
     return await ModelService(db).list_roles(workspace_id)
+
+
+async def read_workspace_policy(
+    db: AsyncSession, workspace_id: UUID, scenario: str,
+) -> int:
+    if scenario not in MODEL_SCENARIOS:
+        raise AgentException.message("模型场景不存在", {"scenario": scenario})
+    policy = await ModelService(db).read_policy(workspace_id)
+    return policy.max_tokens_by_scenario[scenario]
+
+
+async def read_policy(
+    db: AsyncSession, workspace_id: UUID,
+) -> WorkspaceModelPolicyResponse:
+    return await ModelService(db).read_policy(workspace_id)
+
+
+async def update_policy(
+    db: AsyncSession, workspace_id: UUID, payload: WorkspaceModelPolicyRequest,
+) -> WorkspaceModelPolicyResponse:
+    return await ModelService(db).update_policy(workspace_id, payload)
 
 
 async def assign_role(

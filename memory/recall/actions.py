@@ -183,12 +183,11 @@ class MemoryRecallRunner:
                         resolved = await self.models.resolve(
                             db, workspace_id, user_id, "memory_selector"
                         )
-                # 模型名取解析器按 memory_selector 场景给出的结果,输出上限与超时按本次调用传入。
+                # 模型名和输出上限均取工作区策略，超时按记忆选择器的运行时预算传入。
                 options = replace(
                     resolved.settings.for_usage(
                         "memory_selector", session_id=session_id, turn_id=turn_id
                     ),
-                    max_tokens=settings.llm_memory_selector_max_tokens,
                     timeout=settings.memory_selector_timeout_seconds,
                 )
                 output = await resolved.client.complete_structured(

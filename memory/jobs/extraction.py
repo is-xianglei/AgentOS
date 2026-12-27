@@ -204,6 +204,7 @@ class PreparedMemoryExtraction:
 
     source: ExtractionSource
     model: str
+    max_tokens: int
     client: ModelClient | None = field(default=None, repr=False, compare=False)
     usage: ModelUsageContext | None = field(default=None, repr=False, compare=False)
 

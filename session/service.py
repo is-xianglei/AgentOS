@@ -1078,7 +1078,7 @@ class SessionService(SessionQueueService):
             scenario = "workflow"
         else:
             scenario = "agent"
-        # provider 为 None 表示工作区没有可用的模型服务配置，回落到 .env 的全局 provider。
+        # provider 为 None 时保留未指定状态，后续运行时会报告工作区缺少可用模型。
         provider = await ModelService(self.db).select_provider(
             workspace_id,
             user_id,

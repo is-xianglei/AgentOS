@@ -94,10 +94,8 @@ API 和独立流水线执行进程启动时都会检查数据库。空库会在�
 - `AGENTOS_JWT_SECRET_KEY` 用于 JWT 签名，至少需要 32 字节。可用
   `python -c 'import secrets; print(secrets.token_hex(32))'` 生成随机值；更换后已有令牌失效，
   由该密钥派生的分享令牌密文也无法再回显。
-- `AGENTOS_LLM_PROVIDER`（anthropic / openai），以及对应的 `AGENTOS_ANTHROPIC_BASE_URL`、
-  `AGENTOS_ANTHROPIC_API_KEY`、`AGENTOS_ANTHROPIC_MODEL` 或 `AGENTOS_OPENAI_BASE_URL`、
-  `AGENTOS_OPENAI_API_KEY`、`AGENTOS_OPENAI_MODEL`。工作区里配置了模型时优先用工作区的，这组配置只作回退。
-  Anthropic 的 base_url 不带 `/v1`，OpenAI 的必须带 `/v1`。
+- 模型供应商、模型名、密钥、思考档位和各场景输出上限均在工作区的模型管理页面配置。
+  工作区管理员可以管理多个端点并分配场景角色，成员从工作区可用模型中选择。
 - `AGENTOS_TEAM_MAX_AUTO_TURNS`：用户没有发言时，队友消息最多连续触发几个 lead 自动回合，默认 5，0 表示不自动触发。
 
 **查存储用途：** `uv run python -m core.storage_catalog` 列出本部署的键和目录；在命令后加一个
@@ -192,7 +190,7 @@ docker compose ps
 | NATS JetStream | 后台任务派发和消费必需。后端自动创建或核验工作队列，执行器缺少 NATS 地址会退出 |
 | MinIO | 附件、数据集文件、流水线文件和应用制品。使用 S3 端口，首次写入会按需建桶 |
 | 沙箱驱动 | API 启动时校验。应用开发、构建和独立验收需要外部 CubeSandbox 及[兼容的运行镜像](deploy/cube-template/README.md)。草稿源码使用 [JuiceFS 持久卷和专用 MinIO 桶](docs/application-juicefs.md)。开发实例的初始化助手需要执行 `/usr/bin/mount --bind`，将依赖和构建产物放在沙箱本地盘 |
-| 模型服务 | 使用模型时先读取工作区配置，环境中的 Anthropic 或 OpenAI 配置用于回退 |
+| 模型服务 | 所有模型端点和调用策略由工作区管理员在模型管理页面维护 |
 | Neo4j、n8n、SMTP、MCP Server | 分别按需接入图投影、n8n 流水线、邮件邀请和远程工具 |
 
 ### 独立开发环境
@@ -218,7 +216,7 @@ path.write_text(config)
 PY
 ```
 
-独立环境仅使用 `.env.compose.local`。需要模型或邮件时，按 [.env.example](.env.example) 补充对应配置。
+独立环境仅使用 `.env.compose.local`。模型端点由工作区管理员在模型管理页面添加，邮件服务按需配置。
 默认 `host` 驱动在容器内以后端用户身份执行命令，缺少用户隔离，仅供可信开发使用。
 切换到 Cube 时，配置容器可达的控制面和代理地址，并为每个独立数据库分配唯一的
 `AGENTOS_SANDBOX_DEPLOYMENT_TAG`，避免看护任务误回收其他部署的沙箱。

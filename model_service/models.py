@@ -58,3 +58,23 @@ class ModelRoleRecord(Base):
         index=True,
         comment="供应商ID（关联 model_providers.provider_id 主键）",
     )
+
+
+class WorkspaceModelPolicyRecord(Base):
+    __tablename__ = "workspace_model_policies"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", name="uq_workspace_model_policies_workspace"),
+        {"schema": "agent", "comment": "工作区模型调用策略"},
+    )
+
+    id: Mapped[UUIDPrimaryKey] = mapped_column(comment="策略ID")
+    workspace_id: Mapped[UUID] = mapped_column(
+        ForeignKey("organization.workspaces.id", ondelete="CASCADE"),
+        index=True,
+        comment="所属工作区ID（关联 workspaces.id 主键）",
+    )
+    max_tokens_by_scenario: Mapped[dict[str, Any]] = mapped_column(
+        MutableDict.as_mutable(json_type()),
+        default=dict,
+        comment="各模型场景的最大输出 token 数",
+    )

@@ -13,7 +13,6 @@ from openai import NOT_GIVEN, APIConnectionError, APIStatusError, AsyncOpenAI, O
 from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
 
-from core.config import settings as app_settings
 from core.context_usage import ContextMeasurement
 from core.errors import AgentException
 from core.events import BlockType, ToolInfo, Usage
@@ -52,6 +51,8 @@ from harness.domain.messages import (
     UserMessage,
 )
 from harness.domain.prompts.artifacts import DOCUMENT_ATTACHMENT, IMAGE_ATTACHMENT
+
+_DEFAULT_MAX_OUTPUT_TOKENS = 131072
 
 # OpenAI 的 role="tool" 消息没有 is_error 字段(Anthropic 的 tool_result 有)。
 # 该信号不能静默丢弃——否则模型分不清工具返回的是结果还是失败原因,故编成
@@ -741,12 +742,11 @@ class OpenAIClient(ModelClient):
     ) -> None:
         """只接收端点配置；思考强度与输出上限经 ModelSettings 按调用传入。
 
-        reasoning_levels 为 None 表示 .env 端点：未指定思考强度时沿用 openai_thinking_* 与
-        openai_reasoning_effort。.env 端点没有声明兼容协议或 none 映射，fast 只保留模型默认行为。
+        工作区端点由 builder 传入已收敛的档位映射表。
         """
         self.model = model
-        self.api_key = api_key or app_settings.openai_api_key
-        self.base_url = base_url or app_settings.openai_base_url
+        self.api_key = api_key or ""
+        self.base_url = base_url or "https://api.openai.com/v1"
         self.capacity = ModelCapacityReader("openai", (self.base_url, self.api_key))
         self.max_retries = max_retries
         self.timeout = timeout
@@ -760,17 +760,9 @@ class OpenAIClient(ModelClient):
         level = resolve_level(self.reasoning_levels, effort)
         # .env 端点未指定思考强度时沿用环境配置(DeepSeek 的 extra_body.thinking 扩展)。
         if level is None:
-            if not app_settings.openai_thinking_enabled:
-                return {}
-            result: dict[str, Any] = {"extra_body": {"thinking": {"type": "enabled"}}}
-            if app_settings.openai_reasoning_effort:
-                result["reasoning_effort"] = app_settings.openai_reasoning_effort
-            return result
+            return {}
 
         protocol = self.thinking_protocol
-        # .env 端点没有声明兼容协议,fast 只保留模型默认行为,不下发未经确认的私有开关。
-        if self.reasoning_levels is None and not level.enabled:
-            protocol = "openai"
         # 按网关协议决定思考开关的下发位置:deepseek 用 extra_body.thinking,
         # chat_template 用 extra_body.chat_template_kwargs,openai 原生协议没有开关字段。
         result = {}
@@ -801,19 +793,7 @@ class OpenAIClient(ModelClient):
         """把思考配置映射为 Responses API 的 reasoning 参数。"""
         level = resolve_level(self.reasoning_levels, effort)
         if level is None:
-            if not app_settings.openai_thinking_enabled:
-                return {}
-            configured_effort = app_settings.openai_reasoning_effort
-            if self.thinking_protocol in {"openai", "deepseek"}:
-                return {"reasoning": {"effort": configured_effort or "high"}}
-            return {
-                "extra_body": {
-                    "chat_template_kwargs": {
-                        "thinking": True,
-                        **({"reasoning_effort": configured_effort} if configured_effort else {}),
-                    }
-                }
-            }
+            return {}
 
         if not level.enabled:
             if self.thinking_protocol == "openai":
@@ -1179,7 +1159,7 @@ class OpenAIClient(ModelClient):
         model_id = settings.require_model_id()
         model_input = self._encode_response_context(context)
         reasoning = self._responses_reasoning_kwargs(settings.effort)
-        max_tokens = settings.max_tokens or app_settings.llm_default_max_tokens
+        max_tokens = settings.max_tokens or _DEFAULT_MAX_OUTPUT_TOKENS
         request_kwargs: RequestBody = {
             "model": model_id,
             **model_input,

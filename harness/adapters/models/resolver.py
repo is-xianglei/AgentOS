@@ -1,9 +1,9 @@
-"""ModelResolver 的实现：工作区模型配置优先，没有可用配置时回落 .env 的全局 provider。
+"""ModelResolver 的实现：所有模型端点和场景输出上限都来自工作区配置。
 
 会话、子代理、Workflow 与 Memory 任务的模型选择规则都收在这里。工作区配置经读取操作
 （model_service.service.select_model_endpoint）读出端点值对象，读完事务即结束，建客户端在事务之外，
 解析器因此不绑定任何数据库会话，进程里一个实例即可。
-.env 路径不再改客户端属性，思考强度只放进返回的 ModelSettings，由客户端按调用翻译成各家参数。
+客户端构造在端点值对象读取完成后进行，解析器因此不绑定数据库会话。
 """
 
 
@@ -13,8 +13,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.errors import AgentException
 from harness.adapters.models.builder import build_resolved_model
-from harness.adapters.models.factory import create_model_client
 from harness.app.ports import (
     Effort,
     ModelSettings,
@@ -24,18 +24,11 @@ from harness.app.ports import (
     SessionModelOptions,
 )
 from harness.domain.model_usage import ModelCallOwner
-from model_service.service import select_model_endpoint
-
-
-def resolve_env_model(scenario: str, effort: Effort | None) -> ResolvedModel:
-    """按 .env 的全局 provider 与场景模型建客户端；模型名取工厂按场景解析出的结果。"""
-    client = create_model_client(scenario=scenario)
-    return ResolvedModel(
-        client=client,
-        settings=ModelSettings(model_id=client.model, effort=effort),
-        fetch_capacity=client.capacity.fetch,
-        count_input=client.count_context_input,
-    )
+from model_service.service import (
+    read_workspace_policy,
+    select_model_endpoint,
+    select_model_endpoint_by_name,
+)
 
 
 class DatabaseModelResolver:
@@ -71,19 +64,17 @@ class DatabaseModelResolver:
         provider_id: UUID | None = None,
         effort: Effort | None = None,
     ) -> ResolvedModel:
-        """优先用工作区的模型服务配置；没有可用配置时回落到 .env 的全局 provider。
-
-        工作区端点未指定思考强度时按 fast 处理；.env 端点未指定时沿用 {provider}_thinking_*。
-        """
-        endpoint = None
-        if workspace_id is not None:
-            endpoint = await select_model_endpoint(
-                db, workspace_id, user_id, provider_id, scenario
+        """只从工作区配置解析端点和场景输出上限。"""
+        if workspace_id is None:
+            raise AgentException.message("当前模型调用缺少工作区，无法解析工作区模型")
+        endpoint = await select_model_endpoint(db, workspace_id, user_id, provider_id, scenario)
+        if endpoint is None:
+            raise AgentException.message(
+                "当前工作区没有可用模型，请联系管理员配置模型",
+                {"workspace_id": str(workspace_id), "scenario": scenario},
             )
-        if endpoint is not None:
-            model = build_resolved_model(endpoint, effort)
-        else:
-            model = resolve_env_model(scenario, effort)
+        max_tokens = await read_workspace_policy(db, workspace_id, scenario)
+        model = build_resolved_model(endpoint, effort, max_tokens)
         return self._with_usage(model, workspace_id, user_id, scenario)
 
     async def for_session(
@@ -122,11 +113,12 @@ class DatabaseModelResolver:
     ) -> ResolvedModel:
         """按后台任务入队时冻结的模型解析。
 
-        旧任务只存了 .env 模型名、没有 provider，不能迁往后来新增的数据库端点；
-        冻结的模型名由调用方写进 ModelSettings.model_id，这里只负责选端点。
+        冻结模型名与 provider 时按工作区端点精确定位；未冻结时使用当前工作区场景指派。
         """
         if model and not provider_id:
-            resolved = resolve_env_model(scenario, None)
+            endpoint = await select_model_endpoint_by_name(db, workspace_id, model)
+            max_tokens = await read_workspace_policy(db, workspace_id, scenario)
+            resolved = build_resolved_model(endpoint, None, max_tokens)
             return self._with_usage(resolved, workspace_id, user_id, scenario)
         return await self.resolve(
             db, workspace_id, user_id, scenario, provider_id=provider_id

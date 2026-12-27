@@ -163,6 +163,7 @@ class PreparedDream:
     prompt_version: str
     base_catalog_version: int
     entries: tuple[MemoryDreamEntry, ...]
+    max_tokens: int = 8192
     client: ModelClient | None = field(default=None, repr=False, compare=False)
     usage: ModelUsageContext | None = field(default=None, repr=False, compare=False)
 
@@ -322,6 +323,7 @@ class MemoryDreamService:
             user_id=space.user_id,
             workspace_id=space.workspace_id,
             model=model,
+            max_tokens=8192,
             prompt_version=job.prompt_version or settings.memory_dream_prompt_version,
             base_catalog_version=space.catalog_version,
             entries=entries,

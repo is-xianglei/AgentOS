@@ -25,7 +25,6 @@ from core.redis_client import RedisClients, build_redis_clients
 from core.storage_names import memory_retention_keys
 from core.task_queue import ConsumerSpec, RetryTask
 from database.engine import AsyncSessionLocal
-from harness.adapters.models.factory import create_model_client, resolve_scenario_model
 from harness.app.model_timeout import model_timeout
 from harness.app.ports import (
     ModelClient,
@@ -97,7 +96,9 @@ async def extract_with_llm(
     llm: ModelClient | None = None,
 ) -> MemoryExtractionResult:
     """不持有数据库 Session，调用模型并执行严格二次校验。"""
-    client = llm or prepared.client or create_model_client(scenario="memory_extractor")
+    client = llm or prepared.client
+    if client is None:
+        raise MemoryExtractionFailure("model_missing", "工作区没有可用的记忆提取模型", retryable=False)
     source = prepared.source
     payload = {
         "messages": [message.to_dict(source.turn_id) for message in source.messages],
@@ -124,7 +125,7 @@ async def extract_with_llm(
             ),
             ModelSettings(
                 model_id=prepared.model,
-                max_tokens=settings.llm_memory_extractor_max_tokens,
+                max_tokens=prepared.max_tokens,
                 timeout=settings.memory_extractor_timeout_seconds,
                 usage=prepared.usage,
             ),
@@ -142,10 +143,12 @@ async def dream_with_llm(
     prompts = MemoryDreamService.scoped_prompts(prepared.entries)
     if not prompts:
         return MemoryDreamResult()
-    client = llm or prepared.client or create_model_client(scenario="memory_dream")
+    client = llm or prepared.client
+    if client is None:
+        raise MemoryDreamFailure("model_missing", "工作区没有可用的记忆整理模型", retryable=False)
     options = ModelSettings(
         model_id=prepared.model,
-        max_tokens=settings.llm_memory_dream_max_tokens,
+        max_tokens=prepared.max_tokens,
         timeout=settings.memory_dream_timeout_seconds,
         usage=prepared.usage,
     )
@@ -252,15 +255,11 @@ async def prepare_extraction(
         ).usage
     model = source.job_model or getattr(client, "model", None)
     if not model:
-        try:
-            model = resolve_scenario_model("memory_extractor")
-        except AgentException as exc:
-            raise MemoryExtractionFailure(
-                "model_missing",
-                exc.message,
-                retryable=False,
-            ) from exc
-    return PreparedMemoryExtraction(source=source, model=model, client=client, usage=usage)
+        raise MemoryExtractionFailure("model_missing", "工作区没有可用的记忆提取模型", retryable=False)
+    max_tokens = resolved.settings.max_tokens if llm is None else 4096
+    return PreparedMemoryExtraction(
+        source=source, model=model, max_tokens=max_tokens or 4096, client=client, usage=usage
+    )
 
 
 async def prepare_dream(
@@ -294,14 +293,12 @@ async def prepare_dream(
         usage = resolved.settings.for_usage("memory_dream", task_id=job_id).usage
     model = ref.model or getattr(client, "model", None)
     if not model:
-        try:
-            model = resolve_scenario_model("memory_dream")
-        except AgentException as exc:
-            raise MemoryDreamFailure("model_missing", exc.message, retryable=False) from exc
+        raise MemoryDreamFailure("model_missing", "工作区没有可用的记忆整理模型", retryable=False)
     async with AsyncSessionLocal() as db:
         prepared = await freeze_dream(db, job_id, worker_id, model)
         await db.commit()
-    return replace(prepared, client=client, usage=usage)
+    max_tokens = resolved.settings.max_tokens if llm is None else 8192
+    return replace(prepared, client=client, usage=usage, max_tokens=max_tokens or 8192)
 
 
 # ---------- Job 执行 ----------
@@ -468,7 +465,7 @@ class MemoryJobRunner:
         # 写入 Memory、推进 Dream 门控和标记成功在同一事务内提交。
         async with AsyncSessionLocal() as db:
             applied = await finish_extraction(
-                db, source, self.worker_id, result, resolve_scenario_model
+                db, source, self.worker_id, result
             )
             await db.commit()
         return applied

@@ -19,8 +19,7 @@ from model_service.policy import (
 from model_service.service import ProviderEndpoint
 
 # 工作区端点统一的 SDK 重试与超时：模型服务配置里没有这两项，沿用既有取值。
-_WORKSPACE_MAX_RETRIES = 1
-_WORKSPACE_TIMEOUT_SECONDS = 30.0
+_DEFAULT_MAX_RETRIES = 2
 
 
 def reasoning_levels(extra_config: dict[str, Any], provider: str = "") -> ReasoningLevels:
@@ -48,13 +47,15 @@ def reasoning_levels(extra_config: dict[str, Any], provider: str = "") -> Reason
 def build_model_client(record: ProviderEndpoint) -> AnthropicClient | OpenAIClient:
     """按工作区模型端点构造客户端：Anthropic 走原生协议，其余供应商走 OpenAI 兼容协议。"""
     extra = record.extra_config or {}
+    max_retries = extra.get("max_retries", _DEFAULT_MAX_RETRIES)
+    timeout = extra.get("timeout_seconds")
     if record.provider == "anthropic":
         return AnthropicClient(
             model=record.model_name,
             api_key=record.api_key or "no-key",
             base_url=record.base_url,
-            max_retries=_WORKSPACE_MAX_RETRIES,
-            timeout=_WORKSPACE_TIMEOUT_SECONDS,
+            max_retries=max_retries,
+            timeout=timeout,
             thinking_budget_tokens=extra.get("thinking_budget_tokens"),
             reasoning_levels=reasoning_levels(extra, record.provider),
         )
@@ -66,8 +67,8 @@ def build_model_client(record: ProviderEndpoint) -> AnthropicClient | OpenAIClie
         model=record.model_name,
         api_key=record.api_key or "no-key",
         base_url=record.base_url,
-        max_retries=_WORKSPACE_MAX_RETRIES,
-        timeout=_WORKSPACE_TIMEOUT_SECONDS,
+        max_retries=max_retries,
+        timeout=timeout,
         reasoning_source=source,
         thinking_protocol=resolve_thinking_protocol(record.provider, extra),
         fast_reasoning_effort=extra.get("fast_reasoning_effort"),
@@ -75,15 +76,24 @@ def build_model_client(record: ProviderEndpoint) -> AnthropicClient | OpenAIClie
     )
 
 
-def build_resolved_model(record: ProviderEndpoint, effort: Effort | None) -> ResolvedModel:
+def build_resolved_model(
+    record: ProviderEndpoint,
+    effort: Effort | None,
+    max_tokens: int,
+) -> ResolvedModel:
     """构造客户端并带上该端点的默认调用参数：模型名取配置，思考强度按调用方请求。
 
     effort 为 None 时按 fast 处理（见 ReasoningLevels.level），工作区端点没有独立的默认思考开关。
     """
     client = build_model_client(record)
+    extra = record.extra_config or {}
     return ResolvedModel(
         client=client,
-        settings=ModelSettings(model_id=record.model_name, effort=effort),
+        settings=ModelSettings(
+            model_id=record.model_name,
+            effort=effort,
+            max_tokens=min(max_tokens, extra.get("max_output_tokens", max_tokens)),
+        ),
         provider_record_id=record.provider_id,
         fetch_capacity=client.capacity.fetch,
         count_input=client.count_context_input,

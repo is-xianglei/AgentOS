@@ -3,7 +3,6 @@
 由调用方提交事务，模型解析与调用在 memory/jobs/actions.py 中执行。
 """
 
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -41,11 +40,6 @@ DREAM_TOPIC = "memory.dream"
 # 第 N 次失败后等待 _RETRY_DELAYS_SECONDS[N-1] 秒再重试，超出部分沿用最后一档。
 _RETRY_DELAYS_SECONDS = (5, 30, 120, 600, 1800)
 
-# 按场景解析 .env 端点的模型名（动作层传入 harness.adapters.models.factory.resolve_scenario_model）。
-# 数据层不导入模型适配器，工作区没有配置模型服务时才调用；解析不出时它抛中文 AgentException。
-EnvModel = Callable[[str], str]
-
-
 class MemoryJobService:
     """在业务事务中可靠创建 Memory Job，并承载 Runner 各段数据库事务里的数据读写。"""
 
@@ -58,8 +52,6 @@ class MemoryJobService:
         self,
         session_id: UUID,
         turn_id: UUID,
-        *,
-        env_model: EnvModel,
     ) -> MemoryJobRecord:
         """为真正完成的 Turn 幂等入队一次提取任务。
 
@@ -92,9 +84,7 @@ class MemoryJobService:
         prompt_version = settings.memory_extractor_prompt_version
         idempotency_key = f"extract:{session.id}:{turn.id}:{prompt_version}"
 
-        # 入队即冻结实际生效的模型:工作区配置了模型服务时用其模型并记下 provider,
-        # 否则回落到 .env 的场景模型。解析不出会抛中文 AgentException,
-        # 由调用方的 SAVEPOINT 隔离,不影响主链路。
+        # 入队时冻结已指派模型；未指派时留空，由执行时的工作区解析器处理。
         from model_service.service import ModelService
 
         provider = await ModelService(self.db).select_provider(
@@ -107,7 +97,7 @@ class MemoryJobService:
             model = provider.model_name
             payload["model_provider_id"] = str(provider.provider_id)
         else:
-            model = env_model("memory_extractor")
+            model = None
         return await self.job_repo.enqueue_extract(
             space_id=space.id,
             session_id=session.id,
@@ -125,7 +115,6 @@ class MemoryJobService:
         job: MemoryJobRecord,
         *,
         completed_at: datetime,
-        env_model: EnvModel,
     ) -> MemoryJobRecord | None:
         """按不同 Session 计数，并在同一事务内执行 Dream 五项门控。"""
         if job.job_type != "extract" or job.session_id is None:
@@ -206,7 +195,7 @@ class MemoryJobService:
             model = provider.model_name
             payload["model_provider_id"] = str(provider.provider_id)
         else:
-            model = env_model("memory_dream")
+            model = None
         dream = await self.job_repo.enqueue_dream(
             space_id=space.id,
             idempotency_key=idempotency_key,
@@ -280,8 +269,6 @@ class MemoryJobService:
         source: ExtractionSource,
         worker_id: str,
         result: MemoryExtractionResult,
-        *,
-        env_model: EnvModel,
     ) -> MemoryApplyResult:
         """应用提取结果、推进 Dream 门控并标记成功，三者在调用方的同一事务内。"""
         applied = await MemoryExtractionService(self.db).apply(source, worker_id, result)
@@ -291,7 +278,6 @@ class MemoryJobService:
         await self.record_extract_success_and_maybe_enqueue_dream(
             job,
             completed_at=completed_at,
-            env_model=env_model,
         )
         await self.job_repo.mark_succeeded(
             job,
@@ -376,11 +362,10 @@ async def finish_extraction(
     source: ExtractionSource,
     worker_id: str,
     result: MemoryExtractionResult,
-    env_model: EnvModel,
 ) -> MemoryApplyResult:
     """应用提取结果、推进 Dream 门控并标记成功，一次提交。"""
     return await MemoryJobService(db).finish_extraction(
-        source, worker_id, result, env_model=env_model
+        source, worker_id, result
     )
 
 

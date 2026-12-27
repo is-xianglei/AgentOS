@@ -109,7 +109,7 @@ class AgentRuntime:
         llm 是注入的模型客户端，注入后不再按会话解析模型；
         reviewer_for、memory_for 按执行现建审核员（权限判定经读取操作）与记忆 Provider；
         models 是模型解析器（读取操作取工作区模型配置，不绑定会话）；tools 是平台工具集，tool_resolver 在后台
-        执行里每回合解析一次作用域工具；compact_model 在未解析出压缩模型时现建 .env 的 compact 场景模型；
+        执行里每回合解析一次作用域工具；压缩模型由本回合工作区解析结果提供；
         subagents 是 Agent 工具用的子代理启动器；sandboxes 是会话沙箱入口（工具经它按调用拿门面）；
         wake 收集执行期间产生的后继运行提示，请求路径在提交后直接启动；
         每个后台执行使用独立的 AsyncSession。

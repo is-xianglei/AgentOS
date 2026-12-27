@@ -152,6 +152,17 @@ def endpoint(monkeypatch: pytest.MonkeyPatch, session: SessionView) -> _Endpoint
         return AsyncOpenAI(http_client=client, **kwargs)
 
     monkeypatch.setattr(resolver, "select_model_endpoint", AsyncMock(return_value=provider))
+    monkeypatch.setattr(
+        resolver,
+        "read_workspace_policy",
+        AsyncMock(
+            side_effect=lambda _db, _workspace_id, scenario: {
+                "memory_selector": 256,
+                "memory_extractor": 4096,
+                "memory_dream": 8192,
+            }.get(scenario, 131072)
+        ),
+    )
     monkeypatch.setattr(openai_client, "AsyncOpenAI", sdk)
     monkeypatch.setattr(ModelCapacityReader, "fetch", AsyncMock(return_value=None))
     monkeypatch.setattr(

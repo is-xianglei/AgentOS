@@ -1,7 +1,7 @@
 """覆盖模型解析、冻结任务和业务时限，一律使用本地替身。"""
 
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
@@ -20,12 +20,11 @@ from memory.scope import USER_SCOPE
 from model_service.service import ProviderEndpoint
 
 
-@pytest.mark.parametrize("workspace_endpoint", [True, False])
 def test_frozen_job_uses_original_model_and_owner(
-    monkeypatch: pytest.MonkeyPatch, workspace_endpoint: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace, user, task, session, turn = (uuid7() for _ in range(5))
-    provider = uuid7() if workspace_endpoint else None
+    provider = uuid7()
     endpoint = ProviderEndpoint(
         provider_id=provider,
         workspace_id=workspace,
@@ -52,28 +51,22 @@ def test_frozen_job_uses_original_model_and_owner(
         local_scope=USER_SCOPE,
     )
     select_endpoint = AsyncMock(return_value=endpoint)
-    client = OpenAIClient("env-default", api_key="fake", base_url=endpoint.base_url)
-    env_client = Mock(return_value=client)
     generate = AsyncMock(return_value=MemoryExtractionResult())
     monkeypatch.setattr(actions, "AsyncSessionLocal", AsyncSession)
     monkeypatch.setattr(actions, "load_extraction_source", AsyncMock(return_value=source))
     monkeypatch.setattr(resolver, "select_model_endpoint", select_endpoint)
-    monkeypatch.setattr(resolver, "create_model_client", env_client)
+    monkeypatch.setattr(resolver, "read_workspace_policy", AsyncMock(return_value=4096))
     monkeypatch.setattr(OpenAIClient, "complete_structured", generate)
     record = AsyncMock()
     models = DatabaseModelResolver(record)
     prepared = asyncio.run(actions.prepare_extraction(models, task, "worker"))
     asyncio.run(actions.extract_with_llm(prepared))
-    if workspace_endpoint:
-        select_endpoint.assert_awaited_once()
-        env_client.assert_not_called()
-    else:
-        select_endpoint.assert_not_awaited()
-        env_client.assert_called_once_with(scenario="memory_extractor")
+    select_endpoint.assert_awaited_once()
     generate.assert_awaited_once()
     assert generate.await_args is not None
     options: ModelSettings = generate.await_args.args[1]
     assert options.model_id == "frozen"
+    assert options.max_tokens == 4096
     assert options.usage is not None and options.usage.recorder is record
     assert options.usage.owner == ModelCallOwner(
         workspace_id=workspace,

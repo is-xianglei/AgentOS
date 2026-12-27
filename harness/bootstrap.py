@@ -32,7 +32,7 @@ from harness.adapters.mcp.runtime import McpRuntime, McpRuntimeLimits
 from harness.adapters.memory.builtin_provider import BuiltinMemoryProvider
 from harness.adapters.models.builder import build_resolved_model
 from harness.adapters.models.factory import resolve_subagent_model
-from harness.adapters.models.resolver import DatabaseModelResolver, resolve_env_model
+from harness.adapters.models.resolver import DatabaseModelResolver
 from harness.adapters.reviewers.policy_reviewer import PolicyReviewer
 from harness.adapters.sandbox.cube.driver import CubeSandboxDriver, CubeSettings
 from harness.adapters.sandbox.host.driver import HostSandboxDriver
@@ -314,7 +314,7 @@ class Harness:
     - memory：按模型解析器构造记忆 Provider；
     - main_reviewer、subagent_reviewer：基于权限判定构造主 Agent 与子代理的工具调用审核员；
     - compact_model：会话没有解析出压缩模型时现建的模型；
-    - subagent_model：.env 端点上按子代理规格覆盖的模型名，None 表示沿用场景模型；
+    - subagent_model：按子代理规格覆盖的模型名，None 表示沿用工作区场景模型；
     - subagent_launcher：按本装配构造 Agent 工具用的子代理启动器；
     - sandbox_driver、sandbox_config：会话沙箱的驱动与配置（工厂，第一次真正用到沙箱时才取，没配置时那时报错）；
     - mcp_connector：MCP 管理入口用的连接器工厂（探测、缓存失效），None 表示本装配不提供 MCP 管理。
@@ -576,7 +576,7 @@ def _scoped_tool_sources() -> tuple[ScopedToolProvider, ...]:
 
 def probe_model(endpoint: ProviderEndpoint) -> ResolvedModel:
     """探测固定使用待验端点，只归入工作区运维用量。"""
-    model = build_resolved_model(endpoint, Effort.FAST)
+    model = build_resolved_model(endpoint, Effort.FAST, settings.llm_probe_max_tokens)
     owner = ModelCallOwner(
         workspace_id=endpoint.workspace_id,
         user_id=None,
@@ -589,7 +589,7 @@ def probe_model(endpoint: ProviderEndpoint) -> ResolvedModel:
 
 
 def builtin_harness() -> Harness:
-    """内置实现的完整装配：内置记忆、数据库 + .env 模型解析、规则链审核员。"""
+    """内置实现的完整装配：内置记忆、工作区模型解析和规则链审核员。"""
     tools = platform_tool_set()
     return Harness(
         tools=tools,
@@ -602,7 +602,7 @@ def builtin_harness() -> Harness:
         subagent_reviewer=lambda permissions: PolicyReviewer.for_subagent(
             permissions, policy_source=tools
         ),
-        compact_model=partial(resolve_env_model, "compact", None),
+        compact_model=_missing_compact_model,
         subagent_model=resolve_subagent_model,
         subagent_launcher=IsolatedSubAgentLauncher,
         sandbox_driver=sandbox_driver,
@@ -610,6 +610,11 @@ def builtin_harness() -> Harness:
         scoped_tools=_scoped_tool_sources(),
         mcp_connector=mcp_connector,
     )
+
+
+def _missing_compact_model() -> ResolvedModel:
+    """压缩模型必须由本回合工作区解析结果提供。"""
+    raise AgentException.message("当前回合没有解析到工作区压缩模型")
 
 
 @cache

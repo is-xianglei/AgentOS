@@ -6,6 +6,8 @@ from uuid import UUID
 from fastapi import APIRouter, Request
 
 from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.responses import ApiResponse, ok
 from model_service import actions
 from model_service import service as model_scripts
@@ -22,10 +24,49 @@ from model_service.schemas import (
     ModelRoleResponse,
     ModelTestResponse,
     ReasoningProbeRequest,
+    WorkspaceModelPolicyRequest,
+    WorkspaceModelPolicyResponse,
+    WorkspaceModelSetupStatusResponse,
 )
 from model_service.service import provider_schemas
 
 router = APIRouter()
+
+
+@router.get("/setup-status", response_model=ApiResponse[WorkspaceModelSetupStatusResponse])
+async def setup_status(
+    request: Request,
+    user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    *,
+    db: DatabaseSession,
+):
+    status = await model_scripts.read_setup_status(db, workspace_id)
+    can_manage = await AuthorizationService(db).allowed(
+        workspace_id,
+        user.id,
+        Permission.MODEL_MANAGE,
+    )
+    return ok(status.model_copy(update={"can_manage": can_manage}), request)
+
+
+@router.get("/policy", response_model=ApiResponse[WorkspaceModelPolicyResponse])
+async def policy(
+    request: Request, user: CurrentUser, workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    return ok(await model_scripts.read_policy(db, workspace_id), request)
+
+
+@router.put("/policy", response_model=ApiResponse[WorkspaceModelPolicyResponse])
+async def update_policy(
+    payload: WorkspaceModelPolicyRequest,
+    request: Request,
+    user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    *, db: DatabaseSession,
+):
+    return ok(await model_scripts.update_policy(db, workspace_id, payload), request)
 
 
 @router.get("/provider-schemas", response_model=ApiResponse[list[dict[str, Any]]])

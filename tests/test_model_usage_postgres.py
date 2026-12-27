@@ -40,13 +40,18 @@ from model_usage.service import ModelUsageService
 def _migrate(connection: sa.Connection, *, upgrade: bool) -> None:
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
-    revision = ScriptDirectory.from_config(config).get_revision("0023_model_usage")
-    assert revision is not None
+    script = ScriptDirectory.from_config(config)
+    revisions = ("0023_model_usage", "0026_workspace_model_policy")
+    if not upgrade:
+        revisions = tuple(reversed(revisions))
     with Operations.context(MigrationContext.configure(connection)):
-        if upgrade:
-            revision.module.upgrade()
-        else:
-            revision.module.downgrade()
+        for revision_id in revisions:
+            revision = script.get_revision(revision_id)
+            assert revision is not None
+            if upgrade:
+                revision.module.upgrade()
+            else:
+                revision.module.downgrade()
 
 
 async def _verify_stream_report(db: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -413,7 +418,9 @@ async def _run_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
     try:
         async with engine.connect() as connection:
             await connection.execute(sa.schema.CreateSchema(schema))
-            await connection.execution_options(schema_translate_map={"runtime": schema})
+            await connection.execution_options(
+                schema_translate_map={"runtime": schema, "agent": schema}
+            )
             await connection.run_sync(_migrate, upgrade=True)
             sessions = async_sessionmaker(connection, join_transaction_mode="create_savepoint")
             monkeypatch.setattr(actions, "AsyncSessionLocal", sessions)

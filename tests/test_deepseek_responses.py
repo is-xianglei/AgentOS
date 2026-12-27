@@ -100,7 +100,7 @@ def test_invalid_deepseek_mapping_is_rejected_on_save(endpoint: ProviderEndpoint
 def test_responses_sdk_and_tool_replay(
     monkeypatch: pytest.MonkeyPatch, endpoint: ProviderEndpoint, effort: Effort, expected: str,
 ) -> None:
-    resolved = build_resolved_model(endpoint, effort)
+    resolved = build_resolved_model(endpoint, effort, 131072)
     client = resolved.client
     assert isinstance(client, OpenAIClient)
     calls: list[str] = []
@@ -155,7 +155,9 @@ def test_responses_sdk_and_tool_replay(
         assert encoded[1]["call_id"] == encoded[2]["call_id"] == "call_1"
         assert encoded[2]["output"] == "ok"
         assert client._encode_messages(messages)[0]["reasoning_content"] == "计划"
-        other = build_resolved_model(replace(endpoint, provider_id=uuid7()), effort).client
+        other = build_resolved_model(
+            replace(endpoint, provider_id=uuid7()), effort, 131072
+        ).client
         assert isinstance(other, OpenAIClient)
         assert other._encode_response_input(messages) == encoded[1:]
         assert "reasoning_content" not in other._encode_messages(messages)[0]

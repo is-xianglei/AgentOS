@@ -77,6 +77,6 @@ def fit_output(settings: ModelSettings, budget: ContextBudget) -> ModelSettings:
             status_code=422,
             error_code="context_window_exhausted",
         )
-    limit = settings.max_tokens or app_settings.llm_default_max_tokens
+    limit = settings.max_tokens or 131072
     remaining = budget.capacity.tokens - budget.input_tokens
     return replace(settings, max_tokens=min(limit, remaining), budget=budget)

@@ -493,7 +493,7 @@ class SubAgentRunner:
         bus 是父执行的事件出口；运行记录、工具调用账本与读库共用调用方的会话；
         llm 是注入的模型客户端，注入后不再按会话解析模型；models 是模型解析器；
         tools 是平台工具集，既是裁剪的底集，也是没有作用域工具时网关与审核按名查策略的策略全集；
-        subagent_model 按 spec 给出 .env 端点上要覆盖的模型名；sandboxes 是会话沙箱入口（子代理共用父会话的沙箱）。
+        subagent_model 按 spec 给出显式模型覆盖；sandboxes 是会话沙箱入口（子代理共用父会话的沙箱）。
         """
         self.bus = bus
         self.db = db
@@ -556,8 +556,7 @@ class SubAgentRunner:
     ) -> ModelSettings:
         """按会话模型选项解析客户端，返回子代理每轮调用的参数。
 
-        .env 端点上 spec 声明的模型名（固定模型或速度档）覆盖场景模型；
-        数据库端点有自己的模型名，不再用 spec 的 .env 模型名覆盖。
+        spec 显式声明的模型名覆盖场景模型；工作区场景模型由 ModelResolver 解析。
         """
         if self._llm_injected:
             assert self.llm is not None

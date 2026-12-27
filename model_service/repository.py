@@ -6,7 +6,11 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from model_service.models import ModelProviderRecord, ModelRoleRecord
+from model_service.models import (
+    ModelProviderRecord,
+    ModelRoleRecord,
+    WorkspaceModelPolicyRecord,
+)
 
 
 class ModelServiceRepository:
@@ -50,6 +54,12 @@ class ModelServiceRepository:
         statement = select(ModelRoleRecord).where(ModelRoleRecord.workspace_id == workspace_id)
         return list(await self.db.scalars(statement))
 
+    async def get_workspace_policy(self, workspace_id: UUID) -> WorkspaceModelPolicyRecord | None:
+        statement = select(WorkspaceModelPolicyRecord).where(
+            WorkspaceModelPolicyRecord.workspace_id == workspace_id,
+        )
+        return await self.db.scalar(statement)
+
     async def get_role_including_deleted(
         self,
         workspace_id: UUID,
@@ -65,7 +75,10 @@ class ModelServiceRepository:
         )
         return await self.db.scalar(statement)
 
-    async def save(self, record: ModelProviderRecord | ModelRoleRecord) -> None:
+    async def save(
+        self,
+        record: ModelProviderRecord | ModelRoleRecord | WorkspaceModelPolicyRecord,
+    ) -> None:
         self.db.add(record)
         await self.db.flush()
         await self.db.refresh(record)

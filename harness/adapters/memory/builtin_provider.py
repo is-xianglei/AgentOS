@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core import task_queue
 from core.config import settings
-from harness.adapters.models.factory import resolve_scenario_model
 from harness.app.memory_port import MemoryProvider
 from harness.app.ports import ModelResolver
 from harness.domain.memory import MemoryRecall, MemoryWriteTicket, TurnRef
@@ -69,7 +68,6 @@ class BuiltinMemoryProvider(MemoryProvider):
                 job = await MemoryJobService(db).enqueue_extract(
                     turn.session_id,
                     turn.turn_id,
-                    env_model=resolve_scenario_model,
                 )
         except Exception:
             logger.exception(
