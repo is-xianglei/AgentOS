@@ -1,10 +1,45 @@
-"""哨兵变化执行链的接口契约。"""
+"""实例迁移与哨兵变化执行链的接口契约。"""
 
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+
+class PortableObjectInstance(BaseModel):
+    """对象当前值，使用业务键关联，不携带源库行 ID 或数据集版本外键。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    instance_key: str = Field(min_length=1, max_length=64)
+    object_type_id: str = Field(min_length=1)
+    primary_key_value: str = Field(min_length=1)
+    composite_key: bool = False
+    properties: dict[str, JsonValue]
+    computed: dict[str, JsonValue] = Field(default_factory=dict)
+    external_id: str | None = Field(default=None, max_length=255)
+    source: Literal["pipeline", "manual", "import", "action", "collector"] = "import"
+
+
+class PortableLinkInstance(BaseModel):
+    """关系的端点键必须指向同一包内的对象。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    link_key: str = Field(min_length=1, max_length=64)
+    link_type_id: str = Field(min_length=1)
+    source_instance_key: str = Field(min_length=1, max_length=64)
+    target_instance_key: str = Field(min_length=1, max_length=64)
+    properties: dict[str, JsonValue]
+    source: Literal["pipeline", "manual", "import", "action"] = "import"
+
+
+class PortableInstances(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    objects: list[PortableObjectInstance]
+    links: list[PortableLinkInstance]
 
 
 class SentinelReleaseRequest(BaseModel):

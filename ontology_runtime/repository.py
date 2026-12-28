@@ -1,6 +1,6 @@
 """本体运行态的持久化：实例、关系、事实、映射数据源、运行开关、哨兵、动作日志、变更事件。"""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from itertools import batched
 from typing import Any, cast
@@ -15,6 +15,7 @@ from sqlalchemy import (
     case,
     delete,
     func,
+    insert,
     literal,
     or_,
     select,
@@ -508,6 +509,58 @@ class OntologyRuntimeRepository:
             )
         )
         return list(await self.db.scalars(stmt))
+
+    async def insert_projection(
+        self,
+        ontology_id: UUID,
+        release_id: UUID,
+        objects: Sequence[Mapping[str, Any]],
+        links: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """批量插入新投影，用新分配的对象库内 ID 关联两端，返回实际插入的关系数。"""
+        rows = [
+            {
+                "ontology_id": ontology_id,
+                "release_id": release_id,
+                "object_type_id": item["object_type_id"],
+                "instance_key": item["instance_key"],
+                "primary_key_value": item["primary_key_value"],
+                "properties": dict(item.get("properties") or {}),
+                "computed": dict(item.get("computed") or {}),
+                "source": item.get("source") or "pipeline",
+                "external_id": item.get("external_id"),
+                "source_dataset_version_id": item.get("source_dataset_version_id"),
+            }
+            for item in objects
+        ]
+        ids: dict[str, UUID] = {}
+        for start in range(0, len(rows), 1000):
+            result = await self.db.execute(
+                insert(OntologyObjectInstanceRecord).returning(
+                    OntologyObjectInstanceRecord.id, OntologyObjectInstanceRecord.instance_key
+                ),
+                rows[start : start + 1000],
+            )
+            ids.update({key: identifier for identifier, key in result.all()})
+        link_rows = [
+            {
+                "ontology_id": ontology_id,
+                "release_id": release_id,
+                "link_type_id": item["link_type_id"],
+                "link_key": item["link_key"],
+                "source_instance_id": ids[item["source_instance_key"]],
+                "target_instance_id": ids[item["target_instance_key"]],
+                "properties": dict(item.get("properties") or {}),
+                "source": item.get("source") or "pipeline",
+                "source_dataset_version_id": item.get("source_dataset_version_id"),
+            }
+            for item in links
+            if item["source_instance_key"] in ids and item["target_instance_key"] in ids
+        ]
+        for start in range(0, len(link_rows), 1000):
+            batch = link_rows[start : start + 1000]
+            await self.db.execute(insert(OntologyLinkInstanceRecord), batch)
+        return len(link_rows)
 
     async def delete_projection(self, ontology_id: UUID) -> None:
         await self.db.execute(

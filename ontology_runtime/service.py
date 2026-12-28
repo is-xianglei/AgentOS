@@ -30,8 +30,10 @@ from ontology_runtime.models import (
     OntologyObjectInstanceRecord,
     OntologySentinelRuntimeRecord,
 )
+from ontology_runtime.portable_instances import remap_instances
 from ontology_runtime.queries import AggregateQuery, ObjectQuery, RelatedQuery, RelationScope
 from ontology_runtime.repository import OntologyRuntimeRepository
+from ontology_runtime.schemas import PortableInstances, PortableLinkInstance, PortableObjectInstance
 from ontology_runtime.triggers import InstanceChanges, SentinelTrigger
 from ontology_runtime.views import fact_view, iso, link_row, object_row
 
@@ -207,6 +209,132 @@ class OntologyRuntimeService:
             )
         return views
 
+    # -------------------------------------------------------------- 实例迁移
+
+    async def export_instances(
+        self, ontology: OntologyRecord, release: OntologyVersionRecord
+    ) -> PortableInstances:
+        """调用方已锁本体行。再持运行锁读取两张投影表，避免对象和关系来自不同批次。"""
+        if ontology.current_release_id != release.id or release.ontology_id != ontology.id:
+            raise ontology_error("release_context_changed", "只有当前发布可导出实例")
+        await lock_ontology_runtime(self.db, ontology.id)
+        keys: dict[UUID, str] = {}
+        objects: list[PortableObjectInstance] = []
+        for obj in await self.repo.instances(ontology.id, release.id):
+            keys[obj.id] = obj.instance_key
+            item = PortableObjectInstance.model_validate(obj, from_attributes=True)
+            # 单主键本身也可能是 JSON 字符串，按已有实例键判定身份模式。
+            composite = snap.instance_key(ontology.id, obj.object_type_id, obj.primary_key_value)
+            item.composite_key = obj.instance_key == composite
+            objects.append(item)
+        links: list[PortableLinkInstance] = []
+        for link in await self.repo.links(ontology.id, release.id):
+            source = keys.get(link.source_instance_id)
+            target = keys.get(link.target_instance_id)
+            if source is None or target is None:
+                raise ontology_error("validation_failed", "关系端点不在当前发布中，无法完整导出")
+            data = {
+                "link_key": link.link_key,
+                "link_type_id": link.link_type_id,
+                "source_instance_key": source,
+                "target_instance_key": target,
+                "properties": link.properties,
+                "source": link.source,
+            }
+            links.append(PortableLinkInstance.model_validate(data))
+        objects.sort(key=lambda obj: obj.instance_key)
+        links.sort(key=lambda link: link.link_key)
+        return PortableInstances(objects=objects, links=links)
+
+    def validate_instances(
+        self, snapshot: Mapping[str, Any], instances: PortableInstances
+    ) -> None:
+        """按包内原始 ID 校验唯一性与端点类型，避免重发 ID 后才发现实例无法还原。"""
+        object_types = {item["id"] for item in snapshot["object_types"]}
+        link_types = {item["id"]: item for item in snapshot["link_types"]}
+        errors: list[dict[str, str]] = []
+
+        def issue(path: str, message: str) -> None:
+            errors.append({"code": "instance_invalid", "path": path, "message": message})
+
+        types_by_key: dict[str, str] = {}
+        primary_keys: set[tuple[str, str]] = set()
+        for index, obj in enumerate(instances.objects):
+            path = f"instances.objects[{index}]"
+            if obj.object_type_id not in object_types:
+                issue(f"{path}.object_type_id", "对象实例引用的对象类型不存在")
+            if obj.instance_key in types_by_key:
+                issue(f"{path}.instance_key", "对象实例键重复")
+            types_by_key[obj.instance_key] = obj.object_type_id
+            primary = (obj.object_type_id, obj.primary_key_value)
+            if primary in primary_keys:
+                issue(f"{path}.primary_key_value", "同一对象类型内主键重复")
+            primary_keys.add(primary)
+            if obj.composite_key:
+                try:
+                    parts = json.loads(obj.primary_key_value)
+                except (ValueError, RecursionError):
+                    parts = None
+                if (
+                    not isinstance(parts, dict)
+                    or len(parts) < 2
+                    or not all(isinstance(v, str) and v for v in parts.values())
+                    or snap.primary_key_identity(parts) != obj.primary_key_value
+                ):
+                    issue(f"{path}.primary_key_value", "复合主键必须是规范化的多列主键 JSON")
+            for field, values in (("properties", obj.properties), ("computed", obj.computed)):
+                if any(not name or len(name) > 128 for name in values):
+                    issue(f"{path}.{field}", "属性名必须为 1 至 128 个字符")
+
+        link_keys: set[str] = set()
+        for index, link in enumerate(instances.links):
+            path = f"instances.links[{index}]"
+            if link.link_key in link_keys:
+                issue(f"{path}.link_key", "关系实例键重复")
+            link_keys.add(link.link_key)
+            definition = link_types.get(link.link_type_id)
+            if definition is None:
+                issue(f"{path}.link_type_id", "关系实例引用的关系类型不存在")
+                continue
+            endpoints = (("source", link.source_instance_key), ("target", link.target_instance_key))
+            for end, key in endpoints:
+                field = f"{path}.{end}_instance_key"
+                if key not in types_by_key:
+                    issue(field, "关系端点引用的对象实例不存在")
+                elif types_by_key[key] != definition.get(f"{end}_object_type_id"):
+                    issue(field, "关系端点的对象类型与定义不一致")
+        if errors:
+            raise ontology_error(
+                "ontology_import_validation_failed",
+                f"导入文件中的实例未通过校验（{len(errors)} 个错误）",
+                {"errors": errors[:100]},
+            )
+
+    async def import_instances(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        instances: PortableInstances,
+        id_map: Mapping[str, str],
+        actor_user_id: UUID,
+    ) -> ActivationStats:
+        """在新本体的事务内写入已校验的初始投影。哨兵默认停用，不派发激活事件。"""
+        snapshot = snap.normalize_snapshot(release.snapshot)
+        objects, links = remap_instances(ontology.id, snapshot, instances, id_map)
+        await lock_ontology_runtime(self.db, ontology.id)
+        # 导入自文件的事实不属于数据湖，后续试跑不能直接覆盖业务数据。
+        stats = await self._write_projection(
+            ontology, release, objects, links, {}, {}, "import", actor_user_id
+        )
+        if stats.links != len(links):
+            raise ontology_error("ontology_import_validation_failed", "未能关联全部关系实例")
+        await self._materialize_mapping_sources(ontology, release, snapshot, {})
+        for sentinel in snapshot["sentinels"]:
+            sentinel.update(enabled=False, muted=True)
+        await self._materialize_runtimes(ontology, release, None, snapshot, None)
+        await self.db.flush()
+        return stats
+
     # -------------------------------------------------------------- 发布激活（D5）
 
     async def activate_release(
@@ -240,49 +368,49 @@ class OntologyRuntimeService:
         }
         old_link_keys = {key: str(item.link_type_id) for key, item in old_links.items()}
         await self.repo.delete_projection(ontology.id)
-        rows = [
-            {
-                "ontology_id": ontology.id,
-                "release_id": release.id,
-                "object_type_id": item["object_type_id"],
-                "instance_key": item["instance_key"],
-                "primary_key_value": item["primary_key_value"],
-                "properties": dict(item.get("properties") or {}),
-                "computed": dict(item.get("computed") or {}),
-                "source": item.get("source") or "pipeline",
-                "external_id": item.get("external_id"),
-                "source_dataset_version_id": item.get("source_dataset_version_id"),
-            }
-            for item in objects
-        ]
-        ids: dict[str, UUID] = {}
-        for start in range(0, len(rows), 1000):
-            result = await self.db.execute(
-                insert(OntologyObjectInstanceRecord).returning(
-                    OntologyObjectInstanceRecord.id, OntologyObjectInstanceRecord.instance_key
-                ),
-                rows[start : start + 1000],
-            )
-            ids.update({key: identifier for identifier, key in result.all()})
-        link_rows = [
-            {
-                "ontology_id": ontology.id,
-                "release_id": release.id,
-                "link_type_id": item["link_type_id"],
-                "link_key": item["link_key"],
-                "source_instance_id": ids[item["source_instance_key"]],
-                "target_instance_id": ids[item["target_instance_key"]],
-                "properties": dict(item.get("properties") or {}),
-                "source": "pipeline",
-                "source_dataset_version_id": item.get("source_dataset_version_id"),
-            }
-            for item in links
-            if item["source_instance_key"] in ids and item["target_instance_key"] in ids
-        ]
-        for start in range(0, len(link_rows), 1000):
-            await self.db.execute(insert(OntologyLinkInstanceRecord), link_rows[start : start + 1000])
+        stats = await self._write_projection(
+            ontology,
+            release,
+            objects,
+            links,
+            old_values,
+            old_link_keys,
+            f"release://{release.id}",
+            actor_user_id,
+        )
+        await self._materialize_mapping_sources(ontology, release, snapshot, dataset_pins)
+        await self._materialize_runtimes(ontology, release, previous, snapshot, base_snapshot)
+        for dynamic_sentinel in await self.repo.dynamic_sentinels(ontology.id):
+            dynamic_sentinel.enabled = False
+            dynamic_sentinel.status = "disabled"
+            dynamic_sentinel.last_scanned_at = None
+            dynamic_sentinel.last_trial_at = None
+            dynamic_sentinel.last_trial_release_id = None
+            dynamic_sentinel.last_trial_revision = None
+            dynamic_sentinel.last_trial_report = None
+        activation = SentinelTrigger(
+            ontology_id=ontology.id,
+            release_id=release.id,
+            event_kind="release_activation",
+        )
+        await CdcService(self.db).enqueue(activation)
+        await self.db.flush()
+        return stats
+
+    async def _write_projection(
+        self,
+        ontology: OntologyRecord,
+        release: OntologyVersionRecord,
+        objects: Sequence[Mapping[str, Any]],
+        links: Sequence[Mapping[str, Any]],
+        old_values: Mapping[str, tuple[dict[str, Any], dict[str, Any], str]],
+        old_link_keys: Mapping[str, str],
+        source: str,
+        actor_user_id: UUID | None,
+    ) -> ActivationStats:
+        """在运行锁内同步写当前投影及事实链，调用方负责确定是发布替换还是导入新基线。"""
+        link_count = await self.repo.insert_projection(ontology.id, release.id, objects, links)
         writer = FactWriter(self.db, ontology.id, release.id)
-        source = f"release://{release.id}"
         new_keys = set()
         for item in objects:
             key = item["instance_key"]
@@ -346,24 +474,7 @@ class OntologyRuntimeService:
                     )
                 )
         facts = await writer.flush()
-        await self._materialize_mapping_sources(ontology, release, snapshot, dataset_pins)
-        await self._materialize_runtimes(ontology, release, previous, snapshot, base_snapshot)
-        for dynamic_sentinel in await self.repo.dynamic_sentinels(ontology.id):
-            dynamic_sentinel.enabled = False
-            dynamic_sentinel.status = "disabled"
-            dynamic_sentinel.last_scanned_at = None
-            dynamic_sentinel.last_trial_at = None
-            dynamic_sentinel.last_trial_release_id = None
-            dynamic_sentinel.last_trial_revision = None
-            dynamic_sentinel.last_trial_report = None
-        activation = SentinelTrigger(
-            ontology_id=ontology.id,
-            release_id=release.id,
-            event_kind="release_activation",
-        )
-        await CdcService(self.db).enqueue(activation)
-        await self.db.flush()
-        return ActivationStats(objects=len(rows), links=len(link_rows), facts=facts)
+        return ActivationStats(objects=len(objects), links=link_count, facts=facts)
 
     async def _materialize_mapping_sources(
         self,

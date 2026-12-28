@@ -25,7 +25,7 @@ from ontology_runtime.action_engine import ActionEngine, ActionRequest, view_of
 from ontology_runtime.cdc import CdcService
 from ontology_runtime.evaluation import ExternalEffect
 from ontology_runtime.facts import FactDraft, FactWriter, lock_ontology_runtime
-from ontology_runtime.models import OntologyActionLogRecord
+from ontology_runtime.models import OntologyActionLogRecord, OntologyDynamicSentinelRecord
 from ontology_runtime.repository import OntologyRuntimeRepository
 from ontology_runtime.service import OntologyRuntimeService
 from ontology_runtime.triggers import SentinelTrigger
@@ -934,6 +934,35 @@ class GovernanceService:
 
     # -------------------------------------------------------------- 动态哨兵（助手）
 
+    async def export_dynamic_definitions(
+        self, ontology_id: UUID, release_id: UUID
+    ) -> list[dict[str, Any]]:
+        """只导出仍绑定当前发布的定义，排除试跑报告、会话、审批和执行状态。"""
+        rows = await self.repo.dynamic_sentinels(ontology_id, release_id=release_id)
+        return [{**row.definition, "id": str(row.sentinel_id)} for row in rows]
+
+    async def import_dynamic_definitions(
+        self,
+        release: OntologyVersionRecord,
+        definitions: Sequence[dict[str, Any]],
+        actor_user_id: UUID,
+    ) -> None:
+        """导入包已校验引用和分配新 ID。新发布未试跑，必须重新试跑才允许启用。"""
+        for definition in definitions:
+            record = OntologyDynamicSentinelRecord(
+                ontology_id=release.ontology_id,
+                sentinel_id=definition["id"],
+                bound_release_id=release.id,
+                definition=definition,
+                status="disabled",
+                enabled=False,
+                muted=True,
+                validation_report={"passed": True, "errors": [], "compatibility": "current_release"},
+                created_by_user_id=actor_user_id,
+            )
+            self.db.add(record)
+        await self.db.flush()
+
     async def upsert_dynamic_sentinel(
         self,
         workspace_id: UUID,
@@ -943,7 +972,6 @@ class GovernanceService:
         session_id: UUID | None,
     ) -> dict[str, Any]:
         from ontology.gates import structure_issues
-        from ontology_runtime.models import OntologyDynamicSentinelRecord
 
         ontology, release = await self.context(workspace_id, ontology_id, for_update=True)
         snapshot = snap.normalize_snapshot(release.snapshot)

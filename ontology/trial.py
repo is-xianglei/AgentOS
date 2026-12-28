@@ -78,10 +78,11 @@ class TrialOutcome:
 
 
 async def dataset_infos(
-    service: DatasetService, workspace_id: UUID, ids: Sequence[UUID]
+    service: DatasetService, workspace_id: UUID, ids: Sequence[UUID], *, for_share: bool = False
 ) -> dict[UUID, DatasetInfo]:
     infos: dict[UUID, DatasetInfo] = {}
-    for dataset_id, record in (await service.by_ids(workspace_id, ids)).items():
+    records = await service.by_ids(workspace_id, ids, for_share=for_share)
+    for dataset_id, record in records.items():
         approved = await service.has_approved_version(record.id)
         infos[dataset_id] = DatasetInfo(
             id=record.id,

@@ -30,6 +30,7 @@ from ontology.schemas import (
     OntologyDomainItem,
     OntologyDomainUpdateRequest,
     OntologyExportPackage,
+    OntologyImportPreview,
     OntologyImportResult,
     OntologyListItem,
     OntologyPage,
@@ -117,7 +118,21 @@ async def create_ontology(
     return ok(data, request)
 
 
-@router.post("/import", summary="导入结构", response_model=ApiResponse[OntologyImportResult])
+@router.post(
+    "/import/preview", summary="校验并预览本体文件", response_model=ApiResponse[OntologyImportPreview]
+)
+async def preview_import(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    package: Annotated[dict[str, Any], Body()],
+    *,
+    db: DatabaseSession,
+):
+    preview = await ontology_scripts.preview_import(db, workspace_id, package)
+    return ok(preview, request)
+
+
+@router.post("/import", summary="从文件导入新本体", response_model=ApiResponse[OntologyImportResult])
 async def import_ontology(
     request: Request,
     current_user: CurrentUser,
@@ -125,8 +140,7 @@ async def import_ontology(
     package: Annotated[dict[str, Any], Body()],
     *, db: DatabaseSession,
 ):
-    data = await ontology_scripts.import_ontology(db, workspace_id, current_user.id, package)
-    await ontology_actions.invalidate()
+    data = await ontology_actions.import_ontology(db, workspace_id, current_user.id, package)
     return ok(data, request)
 
 
@@ -175,16 +189,25 @@ async def delete_ontology(
 
 
 @router.get(
-    "/{ontology_id}/export", summary="导出结构", response_model=ApiResponse[OntologyExportPackage]
+    "/{ontology_id}/export", summary="导出本体文件", response_model=ApiResponse[OntologyExportPackage]
 )
 async def export_ontology(
     ontology_id: UUID, request: Request, workspace_id: CurrentWorkspaceId,
     version_id: Annotated[UUID | None, Query(description="指定结构快照版本")] = None,
+    download: Annotated[bool, Query(description="直接下载 JSON 文件，保留实例中大整数的精度")] = False,
     *, db: DatabaseSession,
 ):
     result = await ontology_scripts.export_ontology(
         db, workspace_id, ontology_id, version_id=version_id
     )
+    if download:
+        name = quote(f"{result.ontology.name}_{result.ontology.source_version}.json", safe="")
+        headers = {
+            "Content-Disposition": f"attachment; filename=ontology.json; filename*=UTF-8''{name}",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        return Response(result.model_dump_json(), media_type="application/json", headers=headers)
     return ok(result, request)
 
 

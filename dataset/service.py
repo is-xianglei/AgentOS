@@ -175,8 +175,10 @@ class DatasetService:
     async def find(self, workspace_id: UUID | None, dataset_id: UUID) -> DatasetRecord | None:
         return await self.repo.get(workspace_id, dataset_id)
 
-    async def by_ids(self, workspace_id: UUID | None, ids: Sequence[UUID]) -> dict[UUID, DatasetRecord]:
-        return await self.repo.by_ids(workspace_id, ids)
+    async def by_ids(
+        self, workspace_id: UUID | None, ids: Sequence[UUID], *, for_share: bool = False
+    ) -> dict[UUID, DatasetRecord]:
+        return await self.repo.by_ids(workspace_id, ids, for_share=for_share)
 
     async def latest_version(self, dataset: DatasetRecord) -> DatasetVersionRecord | None:
         if dataset.latest_version_id is None:

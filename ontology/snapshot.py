@@ -6,6 +6,7 @@
 import copy
 import hashlib
 import json
+import math
 import re
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
@@ -283,50 +284,139 @@ def refresh_timestamps(
 # ------------------------------------------------------------------ 导入：重发元素 ID
 
 
-def _collect_ids(value: Any, found: set[str]) -> None:
-    if isinstance(value, dict):
-        element_id = value.get("id")
-        if isinstance(element_id, str) and element_id:
-            found.add(element_id)
-        for item in value.values():
-            _collect_ids(item, found)
-    elif isinstance(value, list):
-        for item in value:
-            _collect_ids(item, found)
+REFERENCE_COLLECTIONS = {
+    "object_type_id": "object_types",
+    "source_object_type_id": "object_types",
+    "target_object_type_id": "object_types",
+    "reference_type": "object_types",
+    "link_type_id": "link_types",
+    "action_id": "actions",
+    "target_action_id": "actions",
+    "function_id": "functions",
+    "validation_function_id": "functions",
+    "sentinel_id": "sentinels",
+    "mapping_id": "mappings",
+    "link_mapping_id": "link_mappings",
+}
+DEFINITION_ARRAYS = (
+    "properties", "parameters", "rules", "interfaces", "property_mappings",
+    "parameter_mappings", "bindings", "links", "condition_rows", "stages",
+)
+DEFINITION_OBJECTS = ("config", "pattern")
 
 
-def _rewrite(value: Any, mapping: Mapping[str, str]) -> Any:
-    if isinstance(value, dict):
-        return {
-            mapping.get(key, key) if isinstance(key, str) else key: _rewrite(item, mapping)
-            for key, item in value.items()
-        }
+def definition_nodes(value: Any, path: str) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """只访问定义节点。固定值、请求头和字段映射中的同名键不属于结构引用。"""
     if isinstance(value, list):
-        return [_rewrite(item, mapping) for item in value]
-    if isinstance(value, str):
-        return mapping.get(value, value)
-    return value
+        for index, item in enumerate(value):
+            yield from definition_nodes(item, f"{path}[{index}]")
+    elif isinstance(value, Mapping):
+        yield path, value
+        for key in (*DEFINITION_ARRAYS, *DEFINITION_OBJECTS):
+            if key in value:
+                yield from definition_nodes(value[key], f"{path}.{key}")
 
 
-def _rewrite_layout_key(key: str, mapping: Mapping[str, str]) -> str:
-    return ":".join(mapping.get(part, part) for part in key.split(":"))
+def reference_fields(node: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """动作取值来自函数时，运行时也允许把函数 ID 存在取值字段内。"""
+    for key, target in REFERENCE_COLLECTIONS.items():
+        if key in node:
+            yield key, target
+    if node.get("source_type") == "function" and node.get("source_value"):
+        yield "source_value", "functions"
+    if node.get("value_source") == "function" and node.get("value") and not node.get("function_id"):
+        yield "value", "functions"
+
+
+def remap_references(value: Any, id_map: Mapping[str, str]) -> Any:
+    """重写结构引用，保留列名、参数值、表达式及业务文档中的原始文本。"""
+    if isinstance(value, list):
+        return [remap_references(item, id_map) for item in value]
+    if not isinstance(value, Mapping):
+        return value
+    result = dict(value)
+    for key in (*COLLECTIONS, *DEFINITION_ARRAYS, *DEFINITION_OBJECTS):
+        if key in value:
+            result[key] = remap_references(value[key], id_map)
+    binding = value.get("data_binding")
+    if isinstance(binding, Mapping):
+        updated = dict(binding)
+        for field in ("mapping_id", "link_mapping_id"):
+            old = binding.get(field)
+            if isinstance(old, str):
+                updated[field] = id_map.get(old, old)
+        result["data_binding"] = updated
+    if isinstance(value.get("id"), str):
+        result["id"] = id_map.get(value["id"], value["id"])
+    for field, _ in reference_fields(value):
+        old = value[field]
+        if isinstance(old, str):
+            result[field] = id_map.get(old, old)
+    action_ids = value.get("action_ids")
+    if isinstance(action_ids, list) and all(isinstance(key, str) for key in action_ids):
+        result["action_ids"] = [id_map.get(key, key) for key in action_ids]
+    if isinstance(value.get("action_parameters"), Mapping):
+        result["action_parameters"] = {
+            id_map.get(key, key): params for key, params in value["action_parameters"].items()
+        }
+    return result
+
+
+def portable_layout(
+    snapshot: Mapping[str, Any],
+    layout: Mapping[str, Any] | None,
+    id_map: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """只携带真实节点的有效坐标。导入时还要同步替换节点及其父对象的 ID。"""
+    if not layout:
+        return {}
+    keys: dict[str, str] = {}
+    ids = id_map or {}
+    for item in snapshot.get("object_types") or []:
+        old = item["id"]
+        new = ids.get(old, old)
+        for prefix in ("l1", "l2", "object"):
+            keys[f"{prefix}:{old}"] = f"{prefix}:{new}"
+        for prop in item.get("properties") or []:
+            prop_id = prop["id"]
+            new_key = f"l2:property:{new}:{ids.get(prop_id, prop_id)}"
+            keys[f"l2:property:{old}:{prop_id}"] = new_key
+            keys.setdefault(f"l2:property:{old}:{prop['name']}", new_key)
+    for collection, prefix in (("actions", "l2:action"), ("link_types", "relation")):
+        for item in snapshot.get(collection) or []:
+            old = item["id"]
+            keys[f"{prefix}:{old}"] = f"{prefix}:{ids.get(old, old)}"
+    for item in (*snapshot.get("mappings", []), *snapshot.get("link_mappings", [])):
+        for key in ("curated_dataset_id", "src_dataset_id", "tgt_dataset_id", "edge_dataset_id"):
+            if dataset_id := item.get(key):
+                keys[f"dataset:{dataset_id}"] = f"dataset:{ids.get(dataset_id, dataset_id)}"
+    cleaned: dict[str, Any] = {}
+    for key, point in layout.items():
+        if key not in keys or not isinstance(point, Mapping):
+            continue
+        x, y = point.get("x"), point.get("y")
+        # 过大的坐标会使前端自适应缩放后整张图不可见。
+        if all(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            and abs(v) <= 10_000_000 and math.isfinite(v)
+            for v in (x, y)
+        ):
+            cleaned[keys[key]] = {"x": x, "y": y}
+    return cleaned
 
 
 def regenerate_ids(
     snapshot: Mapping[str, Any], layout: Mapping[str, Any] | None
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], dict[str, str]]:
-    """导入时所有元素 ID（含属性、参数、规则）重新生成，并改写全部嵌套引用和画布布局的键（D2）。
-
-    元素 ID 在快照里全局唯一，等值替换不会误伤：属性名、列名和表达式文本不会恰好等于某个元素 ID。
-    """
+    """导入时所有定义 ID（含属性、参数、规则）重新生成，外部数据集 ID 不变。"""
     normalized = normalize_snapshot(snapshot)
-    found: set[str] = set()
-    _collect_ids(normalized, found)
-    mapping = {old: str(uuid.uuid4()) for old in sorted(found)}
-    rewritten = _rewrite(normalized, mapping)
-    new_layout = {
-        _rewrite_layout_key(str(key), mapping): value for key, value in (layout or {}).items()
-    }
+    mapping: dict[str, str] = {}
+    for collection, items in normalized.items():
+        for _, node in definition_nodes(items, collection):
+            if node.get("id"):
+                mapping[node["id"]] = str(uuid.uuid4())
+    rewritten = remap_references(normalized, mapping)
+    new_layout = portable_layout(normalized, layout, mapping)
     return rewritten, new_layout, mapping
 
 

@@ -9,6 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ontology_runtime.schemas import PortableInstances
+
 Element = dict[str, Any]
 OntologyStatus = Literal["draft", "published", "archived"]
 WorkspaceMode = Literal["runtime", "draft", "trial", "release", "archived"]
@@ -130,22 +132,80 @@ class OntologyImportResult(BaseModel):
 
 
 class ExportOntologyInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    name: str = Field(min_length=1, max_length=128, pattern=r"\S")
+    domain: str = Field(min_length=1, max_length=64, pattern=r"\S")
+    description: str = Field(max_length=4000)
+    icon: str = Field(max_length=64)
+    source_version: str = Field(min_length=1, max_length=32)
+    source_status: OntologyStatus
+
+
+class PortableDataset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: UUID
     name: str
+
+
+class PortableSemantic(BaseModel):
+    """携带业务语义及文档同步状态，源会话和本地指纹不跨本体复用。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    document_title: str
+    document_md: str
+    canvas: dict[str, Any] | None
+    semantic_revision: int = Field(ge=0)
+    stale_structure_hash: str | None = Field(
+        pattern=r"^[0-9a-f]{64}$", description="仅过期文档保留上次同步时的结构指纹",
+    )
+    updated_at: str | None
+
+
+class DatasetBinding(PortableDataset):
+    target_id: UUID | None
+
+
+class OntologyImportPreview(BaseModel):
+    name: str
     domain: str
-    description: str
-    icon: str
-    source_version: str
-    source_status: str
+    counts: dict[str, int]
+    datasets: list[DatasetBinding]
+    errors: list[dict[str, Any]]
+    warnings: list[str]
 
 
-class OntologyExportPackage(BaseModel):
-    format: Literal["ontology-structure"] = "ontology-structure"
-    format_version: Literal[1] = 1
+class OntologyStructurePackage(BaseModel):
+    """AgentOS 已发布的第一版文件只包含四类定义。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["ontology-structure"]
+    format_version: Literal[1]
     exported_at: datetime
     ontology: ExportOntologyInfo
     structure: dict[str, list[Element]]
     canvas_layout: dict[str, Any] | None
+
+
+class OntologyExportPackage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["ontology-structure"] = "ontology-structure"
+    format_version: Literal[2] = 2
+    exported_at: datetime
+    ontology: ExportOntologyInfo
+    structure: dict[str, list[Element]]
+    canvas_layout: dict[str, Any] | None
+    semantic: PortableSemantic | None
+    datasets: list[PortableDataset]
+    dynamic_sentinels: list[Element]
+    instances: PortableInstances | None = Field(
+        description="当前发布的完整实例集。草稿和历史版本没有独立运行态，值为 null",
+    )
 
 
 class OntologyDeleteResult(BaseModel):

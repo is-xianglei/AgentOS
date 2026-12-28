@@ -392,7 +392,7 @@ details.api[open] > summary { background: var(--sunken); }
           <li>本体运行记录沿用 <code>UUIDPrimaryKey</code>，关联列与对应主键同类型。事件顺序由数据库的 BIGINT 序号维护。</li>
           <li>工作区隔离：<code>ontology_domains</code>、<code>ontologies</code>、<code>datasets</code>、<code>pipelines</code> 带 <code>workspace_id</code>；其余表经 <code>ontology_id</code> 或 <code>dataset_id</code> 归属，由 Service 入口统一校验。</li>
           <li>JSON 列用 <code>json_type()</code>（JSONB），可变列包 <code>MutableDict</code> / <code>MutableList</code>；CHECK 约束用 <code>sql_in()</code> 渲染。时间一律 TIMESTAMPTZ，接口输出 ISO 8601 UTC。</li>
-          <li>响应外壳沿用 <code>{data, error, request_id}</code>。只有哨兵 Skill 导出返回 zip，不走外壳。分页统一用查询参数 <code>page</code> / <code>page_size</code>，响应为 <code>{items, total, page, page_size}</code>。</li>
+          <li>响应外壳沿用 <code>{data, error, request_id}</code>。哨兵 Skill 下载返回 ZIP，本体导出指定 <code>download=true</code> 时直接下载 JSON。分页统一用查询参数 <code>page</code> / <code>page_size</code>，响应为 <code>{items, total, page, page_size}</code>。</li>
           <li>字段命名一律 snake_case（D11），本体和哨兵运行记录的 ID 为 UUID 字符串（D12）。</li>
           <li>修订令牌：接口里的 <code>revision</code> 输出为 <code>"&lt;revision&gt;:&lt;snapshot_hash&gt;"</code>，保存时原样作为 <code>base_revision</code> 带回。版本树里的 <code>revision</code> 仍是整数。</li>
           <li>接口层负责路由和响应外壳，Service 编排业务，Repository 使用 <code>AsyncSession</code> 持久化。NATS、Neo4j、Redis 和 webhook 等外部 I/O 由动作层协调。数据库时限沿用 <code>AGENTOS_DB_*</code> 配置。</li>
@@ -708,7 +708,7 @@ details.api[open] > summary { background: var(--sunken); }
         <ul class="plain prose">
           <li><b>成品数据集出新版本</b>：差异在内存里按主键比对，不建临时表。这样运行时 DDL 只剩 <code>lake.ds_{id}</code> 的建表和删表，不超出 D14 登记的例外。行数上限由 <code>AGENTOS_ONTOLOGY_MAX_ROWS_PER_DATASET</code> 控制。</li>
           <li><b>Neo4j 未配置时</b>：<code>AGENTOS_NEO4J_*</code> 三项都配齐才启用投影。没配时发布和灌入不置 <code>projecting</code>，<code>projection_status</code> 保持 <code>ready</code>；<code>/graph</code> 系列接口返回 503 <code>neo4j_unavailable</code>。PostgreSQL 上的本体网络接口不受影响。</li>
-          <li><b>版本编号</b>：同参考项目，本体出生即有不可变的 <code>v0</code> 发布（新建是空结构，导入是导入包的结构），并成为当前发布；改结构要从 <code>v0</code> 分出草稿 <code>v0.1</code>，之后的首个发布是 <code>v1</code>，再往后取所有发布的最大主版本号加 1。<code>v0</code> 没有实例、哨兵和映射，不激活运行态。</li>
+          <li><b>版本编号</b> 从不可变的 <code>v0</code> 发布开始。新建本体使用空基线，导入时按文件恢复定义、映射、语义及实例，哨兵默认停用。修改结构先从 <code>v0</code> 分出草稿 <code>v0.1</code>，首次发布为 <code>v1</code>，之后取最大发布主版本号加 1。</li>
           <li><b>CEP 模式</b>：关联键取实例 key，各阶段要命中同一个实例。缺席模式在截止时间到期后完成，由定时检查发出的 <code>scheduled_scan</code> 推进。</li>
           <li><b>灌入时的关系</b>：灌入只写本数据集产出的对象，但端点数据集的对象映射也参与投影，用来定位关系两端的实例。</li>
           <li><b>Agent 工具（P6）</b>：<code>OntologyList</code>、<code>OntologyDescribe</code>、<code>OntologyQuery</code>、<code>OntologyRunAction</code>、<code>OntologySentinel</code>、<code>OntologySemanticWrite</code> 六个事务型工具，只能绑定到自建 Agent、Workflow 节点和被委派的 Agent，不进 lead 的默认工具集。<code>OntologyRunAction</code> 声明需要审批，接入 AgentOS 已有的工具审批；动作自身的 L1 闸门照常生效。事务型工具不能在提交后做外部 I/O，所以经工具执行的动作里，webhook 只记为待发送，不会发出；站内通知在事务里写入，照常送达。</li>
@@ -1445,12 +1445,15 @@ const APIS = [
     err: ['ontology_not_found'],
     note: '本体和版本软删除；运行态数据物理删除，并删除 Neo4j 投影。长写事务。',
     t: ['ontologies', 'ontology_versions', 'ontology_object_instances', 'ontology_link_instances', 'ontology_facts'] },
-  { g: '本体与领域', m: 'POST', p: '/api/ontologies/import', s: '导入结构', fe: 'ontologies.importStructure',
+  { g: '本体与领域', m: 'POST', p: '/api/ontologies/import/preview', s: '预览本体文件', fe: 'ontologies.previewOntologyImport',
+    req: 'OntologyExportPackage，可附 dataset_bindings', res: 'OntologyImportPreview', err: ['ontology_import_validation_failed'],
+    note: '仅校验并返回目标名称、数量、数据集选择和问题，确认导入时重新校验。', t: ['ontologies', 'datasets'] },
+  { g: '本体与领域', m: 'POST', p: '/api/ontologies/import', s: '导入本体', fe: 'ontologies.importOntology',
     req: 'OntologyExportPackage', res: 'OntologyImportResult', err: ['ontology_import_validation_failed', 'ontology_name_conflict'],
-    note: '所有元素 ID 重新生成并改写嵌套引用，同参考项目直接生成 v0 发布（本地导入基线）并设为当前发布。', t: ['ontologies', 'ontology_domains', 'ontology_versions'] },
-  { g: '本体与领域', m: 'GET', p: '/api/ontologies/{id}/export', s: '导出结构', fe: 'ontologies.exportOntology',
+    note: '新建本体并发布 v0。重发定义 ID 和实例键，重建端点及事实。映射只关联当前工作区的数据集，哨兵默认停用。兼容 AgentOS v1 结构包。', t: ['ontologies', 'ontology_domains', 'ontology_versions', 'ontology_object_instances', 'ontology_link_instances', 'ontology_mapping_sources', 'ontology_sentinel_runtimes', 'ontology_dynamic_sentinels', 'ontology_facts'] },
+  { g: '本体与领域', m: 'GET', p: '/api/ontologies/{id}/export', s: '导出本体', fe: 'ontologies.exportOntology',
     res: 'OntologyExportPackage', err: ['ontology_not_found'],
-    note: '取当前发布，未发布时取最新草稿。剥掉 data_binding；布局只保留 l1: 和 l2: 开头的键。', t: ['ontology_versions'] },
+    note: 'v2 包包含基础信息、七类定义、画布布局、语义层和业务文档。仅当前发布附完整对象及关系实例和动态哨兵。version_id 指定版本，download=true 直接下载 JSON。', t: ['ontologies', 'ontology_versions', 'ontology_object_instances', 'ontology_link_instances', 'ontology_dynamic_sentinels'] },
   { g: '本体与领域', m: 'GET', p: '/api/ontology-domains', s: '领域列表', fe: 'ontologies.listDomains',
     req: 'query：search（名称或说明模糊）', res: 'OntologyDomain[]', note: '按名称排序；每项带 ontology_count。', t: ['ontology_domains', 'ontologies'] },
   { g: '本体与领域', m: 'POST', p: '/api/ontology-domains', s: '新建领域', fe: 'ontologies.createDomain',

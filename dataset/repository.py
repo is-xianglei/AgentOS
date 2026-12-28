@@ -42,12 +42,17 @@ class DatasetRepository:
             stmt = stmt.with_for_update(key_share=True)
         return (await self.db.scalars(stmt)).first()
 
-    async def by_ids(self, workspace_id: UUID | None, ids: Sequence[UUID]) -> dict[UUID, DatasetRecord]:
+    async def by_ids(
+        self, workspace_id: UUID | None, ids: Sequence[UUID], *, for_share: bool = False
+    ) -> dict[UUID, DatasetRecord]:
         if not ids:
             return {}
         stmt = select(DatasetRecord).where(DatasetRecord.id.in_(set(ids)))
         if workspace_id is not None:
             stmt = stmt.where(DatasetRecord.workspace_id == workspace_id)
+        if for_share:
+            # 导入本体时，校验过的映射源在关联写入前不能被删除或改列。
+            stmt = stmt.order_by(DatasetRecord.id).with_for_update(read=True)
         return {record.id: record for record in await self.db.scalars(stmt)}
 
     async def name_taken(self, workspace_id: UUID, name: str) -> bool:

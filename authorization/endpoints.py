@@ -247,7 +247,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
             "version_semantic", "business_model", "dynamic_sentinels", "export_sentinel_skill",
         },
         Permission.ONTOLOGY_WRITE: {
-            "create_ontology", "import_ontology", "update_ontology", "delete_ontology",
+            "create_ontology", "preview_import", "import_ontology", "update_ontology", "delete_ontology",
             "create_domain", "update_domain", "delete_domain", "create_draft", "delete_draft",
             "save_workspace", "save_mappings", "save_layout",
             "upsert_dynamic_sentinel", "update_dynamic_sentinel",

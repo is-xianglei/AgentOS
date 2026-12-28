@@ -21,10 +21,11 @@ from core.errors import AgentException
 from core.storage_names import ONTOLOGY_GENERATION, ontology_cache_key, redis_prefix
 from dataset.actions import decode_parquet
 from dataset.rows import typed_row
+from ontology import service as ontology_scripts
 from ontology import trial as trial_scripts
 from ontology.projection import ProjectionDataset
 from ontology.release import PromoteOutcome, PromoteRequestValues, promote_version
-from ontology.schemas import TrialRunItem, VersionNodeItem
+from ontology.schemas import OntologyImportResult, TrialRunItem, VersionNodeItem
 from ontology.service import OntologyService
 from ontology.workspace import read_sentinel_export
 from ontology_runtime.service import OntologyRuntimeService
@@ -167,7 +168,22 @@ async def run_trial(db: AsyncSession,
     return result
 
 
-# ------------------------------------------------------------------ 发布与删除
+# ------------------------------------------------------------------ 导入、发布与删除
+
+
+async def import_ontology(
+    db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, package: dict[str, Any]
+) -> OntologyImportResult:
+    """先原子提交 PostgreSQL 的全部内容，再刷新缓存和可重建的图投影。"""
+    result = await ontology_scripts.import_ontology(db, workspace_id, actor_user_id, package)
+    await db.commit()
+    await invalidate()
+    if result.ontology.projection_status == "projecting":
+        from ontology_runtime.graph.actions import rebuild_projection
+
+        status = await rebuild_projection(db, result.ontology.id)
+        result.ontology.projection_status = status
+    return result
 
 
 async def promote(db: AsyncSession,

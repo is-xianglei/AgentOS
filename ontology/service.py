@@ -19,8 +19,10 @@ from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
 from database.integrity import unique_conflicts, violated_constraint
+from dataset.service import DatasetService
 from ontology import snapshot as snap
 from ontology.errors import ontology_error
+from ontology.gates import mapping_dataset_ids
 from ontology.models import (
     OntologyDomainRecord,
     OntologyRecord,
@@ -38,23 +40,33 @@ from ontology.schemas import (
     OntologyDomainItem,
     OntologyDomainUpdateRequest,
     OntologyExportPackage,
+    OntologyImportPreview,
     OntologyImportResult,
     OntologyListItem,
     OntologyPage,
     OntologyStatus,
     OntologyUpdateRequest,
+    PortableDataset,
+    PortableSemantic,
     TrialRunItem,
     VersionDeleteResult,
     VersionNodeItem,
     VersionTree,
     WorkspaceMode,
 )
+from ontology.transfer import (
+    clear_source_references,
+    export_semantic,
+    prepare_import,
+    restore_semantic,
+    validation_failed,
+)
+from ontology_runtime.schemas import PortableInstances
 from user.service import UserService
 from workspace.service import WorkspaceService
 
 DEFAULT_ICON = "i-lucide-network"
 DEFAULT_DOMAIN = "其他"
-_LAYOUT_KEY = re.compile(r"^l[12]:")
 _VERSION_MAJOR = re.compile(r"^v(\d+)$")
 
 
@@ -104,10 +116,6 @@ def workspace_mode(version: OntologyVersionRecord) -> WorkspaceMode:
 
 def revision_of(version: OntologyVersionRecord) -> str:
     return snap.revision_token(version.revision, version.snapshot_hash)
-
-
-def filter_layout(layout: Mapping[str, Any] | None) -> dict[str, Any]:
-    return {key: value for key, value in (layout or {}).items() if _LAYOUT_KEY.match(str(key))}
 
 
 def _domain_conflicts() -> dict[str, AgentException]:
@@ -614,14 +622,12 @@ class OntologyService:
         layout: Mapping[str, Any] | None,
         label: str,
         description: str,
+        semantic: PortableSemantic | None = None,
     ) -> OntologyVersionRecord:
-        """本体一出生就有不可变的 v0 发布基线（同参考项目 create_initial_release）。
-
-        新建是空结构，导入是导入包的结构；要改结构就从 v0 分出草稿。v0 没有实例、哨兵和映射，
-        不激活运行态。
-        """
+        """创建不可变的 v0。导入时在同一事务中补齐该基线的运行态。"""
         now = utc_now()
         normalized = snap.refresh_timestamps(snap.empty_snapshot(), snapshot, iso(now) or "")
+        digest = snap.snapshot_hash(normalized)
         release = await self.repo.add_version(
             ontology_id=ontology.id,
             version_number="v0",
@@ -631,9 +637,10 @@ class OntologyService:
             lifecycle_status="released",
             revision=0,
             snapshot=normalized,
-            snapshot_hash=snap.snapshot_hash(normalized),
+            snapshot_hash=digest,
             stats=snap.snapshot_stats(normalized),
-            canvas_layout=filter_layout(layout),
+            canvas_layout=dict(layout or {}),
+            semantic=restore_semantic(semantic, digest),
             published_at=now,
             created_by_user_id=actor_user_id,
         )
@@ -733,118 +740,118 @@ class OntologyService:
 
     # -------------------------------------------------------------- 导入导出
 
-    async def import_package(
-        self, workspace_id: UUID, actor_user_id: UUID, package: Mapping[str, Any]
-    ) -> tuple[OntologyRecord, OntologyVersionRecord]:
-        errors: list[dict[str, str]] = []
-        meta = package.get("ontology")
-        if not isinstance(meta, Mapping):
-            meta = {}
-        structure = package.get("structure")
-        if not isinstance(structure, Mapping):
-            structure = {}
-        if package.get("format") != "ontology-structure":
-            errors.append(
-                {
-                    "code": "format_invalid",
-                    "message": "不是本体结构导出文件（format 应为 ontology-structure）",
-                }
-            )
-        name = meta.get("name")
-        if not isinstance(name, str) or not name.strip():
-            errors.append({"code": "name_required", "message": "导出包缺少本体名称"})
-
-        def collection(key: str) -> list[Any]:
-            value = structure.get(key)
-            return list(value) if isinstance(value, list) else []
-
-        if not collection("object_types"):
-            errors.append(
-                {"code": "object_type_required", "message": "导入的本体至少需要一个对象类型"}
-            )
-        if errors:
-            raise ontology_error(
-                "ontology_import_validation_failed",
-                f"导入文件中的本体结构未通过校验（{len(errors)} 个错误）",
-                {"errors": errors},
-            )
-        raw = {
-            "object_types": collection("object_types"),
-            "link_types": collection("link_types"),
-            "actions": collection("actions"),
-            "functions": collection("functions"),
-        }
-        layout = (
-            package.get("canvas_layout")
-            if isinstance(package.get("canvas_layout"), Mapping)
-            else None
-        )
-        rewritten, new_layout, _ = snap.regenerate_ids(raw, layout)
-        structural = snap.validate_snapshot(rewritten)
-        if structural:
-            raise ontology_error(
-                "ontology_import_validation_failed",
-                f"导入文件中的本体结构未通过校验（{len(structural)} 个错误）",
-                {"errors": [{"code": "structure_invalid", **item} for item in structural]},
-            )
-        base_name = str(meta["name"]).strip()[:120]
-        name = base_name
+    async def import_name(self, workspace_id: UUID, base: str) -> str:
+        name = base
         index = 2
         while await self.repo.name_taken(workspace_id, name):
-            name = f"{base_name}（{index}）"
+            suffix = f"（{index}）"
+            name = base[:128 - len(suffix)] + suffix
             index += 1
+        return name
+
+    async def import_package(
+        self, workspace_id: UUID, actor_user_id: UUID, package: Mapping[str, Any]
+    ) -> OntologyImportResult:
+        from ontology.release import neo4j_configured
+        from ontology_runtime.governance import GovernanceService
+        from ontology_runtime.service import OntologyRuntimeService
+
+        prepared = await prepare_import(self.db, workspace_id, package, for_import=True)
+        if prepared.preview.errors:
+            raise validation_failed(prepared.preview.errors)
+        meta = prepared.package.ontology
+        name = await self.import_name(workspace_id, prepared.preview.name)
         record = await self._insert_ontology(
             workspace_id,
             actor_user_id,
             name=name,
-            domain=str(meta.get("domain") or DEFAULT_DOMAIN)[:64],
+            domain=prepared.preview.domain,
             domain_id=None,
-            description=str(meta.get("description") or ""),
-            icon=str(meta["icon"])[:64] if meta.get("icon") else None,
+            description=meta.description,
+            icon=meta.icon,
             build_mode="import",
         )
-        source_version = str(meta.get("source_version") or "").strip() or "未知"
         version = await self._insert_initial_release(
             record,
             actor_user_id,
-            rewritten,
-            new_layout,
+            prepared.snapshot,
+            prepared.layout,
             "本地导入基线",
-            f"从本地 JSON 导入（源版本 {source_version}）",
+            f"从本地 JSON 导入（源版本 {meta.source_version}）",
+            semantic=prepared.package.semantic,
         )
-        return record, version
+        instances = prepared.package.instances or PortableInstances(objects=[], links=[])
+        if instances.objects or any(
+            prepared.snapshot[key] for key in ("mappings", "link_mappings", "sentinels")
+        ):
+            await OntologyRuntimeService(self.db).import_instances(
+                record, version, instances, prepared.id_map, actor_user_id
+            )
+        if prepared.dynamic_sentinels:
+            await GovernanceService(self.db).import_dynamic_definitions(
+                version, prepared.dynamic_sentinels, actor_user_id
+            )
+        if instances.objects and neo4j_configured():
+            record.projection_status = "projecting"
+            await self.db.flush()
+        return OntologyImportResult(
+            ontology=(await self.list_items([record]))[0],
+            version=ImportedVersion(
+                id=version.id,
+                version_number=version.version_number,
+                version_label=version.version_label,
+            ),
+            counts=prepared.preview.counts,
+        )
 
     async def export_package(
         self, workspace_id: UUID, ontology_id: UUID, *, version_id: UUID | None = None
     ) -> OntologyExportPackage:
-        record = await self.get_ontology(workspace_id, ontology_id)
+        from ontology_runtime.governance import GovernanceService
+        from ontology_runtime.service import OntologyRuntimeService
+
+        # 和发布保持相同锁序，读取到的运行投影必须属于选定版本。
+        record = await self.get_ontology(workspace_id, ontology_id, for_update=True)
         if version_id is None:
             version = await self.effective_version(record)
         else:
             version = await self.get_version(record, version_id)
-        snapshot = snap.normalize_snapshot(version.snapshot if version is not None else None)
-        for collection in ("object_types", "link_types"):
-            for element in snapshot[collection]:
-                for prop in element.get("properties") or []:
-                    if isinstance(prop, dict):
-                        prop.pop("data_binding", None)
+        if version is None:
+            raise ontology_error("version_not_found")
+        snapshot = snap.normalize_snapshot(version.snapshot)
+        clear_source_references(snapshot)
+        instances = None
+        dynamic = []
+        if version.id == record.current_release_id:
+            instances = await OntologyRuntimeService(self.db).export_instances(record, version)
+            dynamic = await GovernanceService(self.db).export_dynamic_definitions(
+                record.id, version.id
+            )
+        ids = sorted(mapping_dataset_ids(snapshot))
+        datasets = await DatasetService(self.db).by_ids(workspace_id, ids)
+        sources = []
+        for dataset_id in ids:
+            dataset = datasets.get(dataset_id)
+            name = dataset.name if dataset is not None else str(dataset_id)
+            sources.append(PortableDataset(id=dataset_id, name=name))
         names = await self.repo.domain_names([record.domain_id])
-        domain = names.get(record.domain_id, "")
         return OntologyExportPackage(
             exported_at=utc_now(),
             ontology=ExportOntologyInfo(
                 id=record.id,
                 name=record.name,
-                domain=domain,
+                domain=names.get(record.domain_id, DEFAULT_DOMAIN),
                 description=record.description,
                 icon=record.icon or DEFAULT_ICON,
-                source_version=version.version_number if version is not None else "v0",
-                source_status=record.status,
+                source_version=version.version_number,
+                source_status=cast(OntologyStatus, record.status),
             ),
-            structure={
-                key: snapshot[key] for key in ("object_types", "link_types", "actions", "functions")
-            },
-            canvas_layout=filter_layout(version.canvas_layout) if version is not None else None,
+            structure=snapshot,
+            canvas_layout=snap.portable_layout(snapshot, version.canvas_layout),
+            semantic=export_semantic(version.semantic, version.snapshot_hash),
+            datasets=sources,
+            dynamic_sentinels=dynamic,
+            instances=instances,
         )
 
     # -------------------------------------------------------------- 版本树与草稿
@@ -1078,24 +1085,19 @@ async def delete_domain(db: AsyncSession, workspace_id: UUID, domain_id: UUID) -
     return DomainDeleteResult(deleted=True)
 
 
+async def preview_import(
+    db: AsyncSession, workspace_id: UUID, package: dict[str, Any]
+) -> OntologyImportPreview:
+    prepared = await prepare_import(db, workspace_id, package, for_import=False)
+    preview = prepared.preview
+    preview.name = await OntologyService(db).import_name(workspace_id, preview.name)
+    return preview
+
+
 async def import_ontology(
     db: AsyncSession, workspace_id: UUID, actor_user_id: UUID, package: dict[str, Any]
 ) -> OntologyImportResult:
-    service = OntologyService(db)
-    record, version = await service.import_package(workspace_id, actor_user_id, package)
-    stats = dict(version.stats or {})
-    return OntologyImportResult(
-        ontology=(await service.list_items([record]))[0],
-        version=ImportedVersion(
-            id=version.id,
-            version_number=version.version_number,
-            version_label=version.version_label,
-        ),
-        counts={
-            key: int(stats.get(key, 0))
-            for key in ("object_types", "link_types", "actions", "functions")
-        },
-    )
+    return await OntologyService(db).import_package(workspace_id, actor_user_id, package)
 
 
 async def export_ontology(
