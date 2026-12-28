@@ -43,6 +43,9 @@ SCOPED_ENDPOINTS: dict[str, dict[str, tuple[Permission, ...]]] = {
 }
 
 ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
+    "mail_service.api": {
+        Permission.MAIL_MANAGE: {"read_settings", "save_settings", "skip_setup", "test_connection"},
+    },
     "datasource.api": {
         Permission.DATASOURCE_READ: {"list_data_sources"},
         Permission.DATASOURCE_MANAGE: {
@@ -56,6 +59,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
         Permission.DATASOURCE_USE: {"data_source_metadata"},
     },
     "workspace.api": {
+        Permission.MEMORY_MANAGE: {"get_memory_settings", "save_memory_settings"},
         Permission.MEMBER_READ: {"list_join_requests"},
         Permission.MEMBER_INVITE: {
             "send_registration_invitation",

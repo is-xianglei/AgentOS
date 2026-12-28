@@ -83,13 +83,31 @@ class WorkspaceRepository:
         )
         return list(await self.db.scalars(stmt))
 
-    async def lock(self, workspace_id: UUID) -> WorkspaceRecord | None:
+    async def read_active_settings(
+        self, workspace_ids: set[UUID], *, lock: bool = False,
+    ) -> dict[UUID, dict[str, Any]]:
+        """直接读取当前设置，避免命中当前会话在鉴权时加载的旧工作区实例。"""
+        if not workspace_ids:
+            return {}
+        stmt = select(WorkspaceRecord.id, WorkspaceRecord.settings).where(
+            WorkspaceRecord.id.in_(workspace_ids),
+            WorkspaceRecord.is_deleted.is_(False),
+            WorkspaceRecord.suspended.is_(False),
+        )
+        if lock:
+            # 清理和记忆写入核对策略后，阻止并发改动直到事务提交。
+            stmt = stmt.order_by(WorkspaceRecord.id).with_for_update(read=True)
+        return {key: value for key, value in await self.db.execute(stmt)}
+
+    async def lock(self, workspace_id: UUID, *, refresh: bool = False) -> WorkspaceRecord | None:
         """FOR NO KEY UPDATE 锁工作区行：串行化同一工作区的配额核对，不挡外键检查。"""
         stmt = (
             select(WorkspaceRecord)
             .where(WorkspaceRecord.id == workspace_id)
             .with_for_update(key_share=True)
         )
+        if refresh:
+            stmt = stmt.execution_options(populate_existing=True)
         return (await self.db.scalars(stmt)).first()
 
     async def update(self, workspace: WorkspaceRecord) -> WorkspaceRecord:

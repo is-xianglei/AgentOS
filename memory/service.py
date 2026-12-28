@@ -48,6 +48,7 @@ from memory.schemas import (
     MemoryUpdateRequest,
 )
 from memory.scope import UNASSIGNED_SCOPE, USER_SCOPE, MemoryScope
+from workspace.schemas import WorkspaceMemorySettings
 from workspace.service import WorkspaceService
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,14 @@ MEMORY_TYPES = frozenset({"user", "feedback", "project", "reference"})
 _MEMORY_KEY_PATTERN = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 _PURGE_CONFIRMATION_TTL_SECONDS = 5 * 60
 _PURGE_TOKEN_VERSION = 1
+
+
+async def read_memory_policy(
+    db: AsyncSession, workspace_id: UUID, *, lock: bool = False,
+) -> WorkspaceMemorySettings | None:
+    """工作区已停用或策略损坏时，跳过自动记忆处理，不影响主对话。"""
+    policies = await WorkspaceService(db).get_memory_settings_by_ids({workspace_id}, lock=lock)
+    return policies.get(workspace_id)
 
 
 @dataclass(frozen=True)

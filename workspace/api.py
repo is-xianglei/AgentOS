@@ -24,6 +24,7 @@ from workspace.schemas import (
     WorkspaceMemberInviteRequest,
     WorkspaceMemberPageResponse,
     WorkspaceMemberResponse,
+    WorkspaceMemorySettings,
     WorkspaceResponse,
     WorkspaceUpdateRequest,
 )
@@ -47,6 +48,40 @@ async def create_workspace(
 ):
     workspace = await workspace_scripts.create_workspace(db, current_user.id, payload)
     return ok(workspace, request)
+
+
+@router.get(
+    "/{workspace_id}/memory-settings",
+    summary="读取工作区长期记忆设置",
+    response_model=ApiResponse[WorkspaceMemorySettings],
+)
+async def get_memory_settings(
+    workspace_id: UUID,
+    request: Request,
+    current_workspace_id: CurrentWorkspaceId,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    _require_path_workspace(workspace_id, current_workspace_id)
+    policy = await workspace_scripts.WorkspaceService(db).get_memory_settings(workspace_id)
+    return ok(policy, request)
+
+
+@router.put(
+    "/{workspace_id}/memory-settings",
+    summary="保存工作区长期记忆设置",
+    response_model=ApiResponse[WorkspaceMemorySettings],
+)
+async def save_memory_settings(
+    workspace_id: UUID,
+    payload: WorkspaceMemorySettings,
+    request: Request,
+    current_workspace_id: CurrentWorkspaceId,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    _require_path_workspace(workspace_id, current_workspace_id)
+    service = workspace_scripts.WorkspaceService(db)
+    policy = await service.save_memory_settings(workspace_id, payload)
+    return ok(policy, request)
 
 
 @router.get("", summary="查询我的工作区", response_model=ApiResponse[list[WorkspaceResponse]])

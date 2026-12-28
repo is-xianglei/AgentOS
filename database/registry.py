@@ -51,6 +51,7 @@ from datasource.models import DataSourceGrantRecord, DataSourceRecord  # noqa: F
 from department.models import DepartmentRecord  # noqa: F401
 from group.models import GroupMemberRecord, GroupRecord  # noqa: F401
 from interaction.models import InteractionRequestRecord, RuntimeSuspensionRecord  # noqa: F401
+from mail_service.models import MailSettingsRecord  # noqa: F401
 from market.models import (  # noqa: F401
     MarketInstallRecord,
     MarketListingRecord,

@@ -8,16 +8,23 @@ from uuid import NIL, UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import settings
 from harness.app.ports import ModelClient, ModelUsageContext
+from harness.domain.prompts.memory_jobs import EXTRACTION_PROMPT_VERSION
+from memory import policy
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import MemoryItemRecord
 from memory.repository import MemoryCatalogEntry, MemoryRepository
 from memory.schemas import MemoryReference
 from memory.scope import USER_SCOPE, MemoryScope
-from memory.service import MEMORY_BODY_MAX_BYTES, MEMORY_CATALOG_MAX_ITEMS, RenderedMemoryCatalog
+from memory.service import (
+    MEMORY_BODY_MAX_BYTES,
+    MEMORY_CATALOG_MAX_ITEMS,
+    RenderedMemoryCatalog,
+    read_memory_policy,
+)
 from session.models import SessionMessage, SessionRecord, SessionTurnRecord
 from session.service import SessionService
+from workspace.schemas import WorkspaceMemorySettings
 
 # 英文句点后须有空白或已到文末，避免把小数、版本号和文件名截成两句。
 _SENTENCE_END = re.compile(r"[。！？!?；;\r\n]|\.(?=\s|$)")
@@ -114,7 +121,7 @@ class MemoryExtractionResult(BaseModel):
     # 因为它会把超量的正常模型输出判成非法结构，导致 Job 非重试直接 dead。
     memories: list[ExtractedMemory] = Field(
         default_factory=list,
-        json_schema_extra={"maxItems": settings.memory_extractor_max_items},
+        json_schema_extra={"maxItems": policy.EXTRACTOR_MAX_ITEMS},
     )
 
     @model_validator(mode="after")
@@ -123,7 +130,7 @@ class MemoryExtractionResult(BaseModel):
         if len(keys) != len(set(keys)):
             raise ValueError("同一范围不能包含重复memory_key")
         # 超量候选截断到配置上限并保留告警，而不是判为 invalid_extractor_output。
-        limit = settings.memory_extractor_max_items
+        limit = policy.EXTRACTOR_MAX_ITEMS
         if len(self.memories) > limit:
             logger.warning(
                 "提取候选数量超过配置上限，已截断多余候选",
@@ -254,6 +261,17 @@ class MemoryExtractionService:
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
+    async def require_enabled(
+        self, workspace_id: UUID, *, lock: bool = False,
+    ) -> WorkspaceMemorySettings:
+        """准备输入和写回时分别核对，已停用的任务直接结束，不再重试。"""
+        options = await read_memory_policy(self.db, workspace_id, lock=lock)
+        if options is None or not options.extraction_enabled:
+            raise MemoryExtractionFailure(
+                "extraction_disabled", "工作区已停用自动提取", retryable=False,
+            )
+        return options
+
     async def load_source(self, job_id: UUID, worker_id: str) -> ExtractionSource:
         """从原始消息和当前 Catalog 构建不含 ORM 对象的提取输入（模型端点由动作层补齐）。"""
         job = await self.job_repo.get_owned_lease(job_id, worker_id, for_update=False)
@@ -267,6 +285,7 @@ class MemoryExtractionService:
         turn = await sessions.get_turn(job.turn_id)
         if session is None or turn is None:
             raise MemoryExtractionFailure("source_missing", "提取来源已不存在", retryable=False)
+        await self.require_enabled(turn.workspace_id)
         projected = await self._read_window(sessions, session, turn)
         application_id = await sessions.application_id_for_turn(turn)
         local_scope = MemoryScope.for_turn(session.id, turn.context_id, application_id)
@@ -291,7 +310,7 @@ class MemoryExtractionService:
             workspace_id=turn.workspace_id,
             job_model=job.model,
             provider_id=UUID(provider_id) if provider_id else None,
-            prompt_version=job.prompt_version or settings.memory_extractor_prompt_version,
+            prompt_version=job.prompt_version or EXTRACTION_PROMPT_VERSION,
             catalog_version=catalog.catalog_version,
             catalog_entries=catalog.entries,
             messages=projected,
@@ -312,7 +331,7 @@ class MemoryExtractionService:
             context_id=turn.context_id,
             through_message_id=completed_id,
             required_message_ids=(turn.started_message_id, completed_id),
-            limit=settings.memory_extractor_max_messages,
+            limit=policy.EXTRACTOR_MAX_MESSAGES,
         )
         required_ids = {turn.started_message_id, completed_id}
         boundary_messages = {
@@ -745,7 +764,7 @@ class MemoryExtractionService:
         required_ids: set[UUID],
     ) -> tuple[ExtractionMessage, ...]:
         """按字符预算裁剪消息窗口，当前轮次的起止消息必定保留。"""
-        limit = settings.memory_extractor_max_chars
+        limit = policy.EXTRACTOR_MAX_CHARS
         required = [message for message in messages if message.id in required_ids]
         optional = [message for message in messages if message.id not in required_ids]
 

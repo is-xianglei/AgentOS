@@ -37,6 +37,7 @@ from harness.app.ports import (
 from harness.domain.context import Context
 from harness.domain.messages import UserMessage
 from harness.domain.prompts.memory_jobs import DREAM_PROMPT, EXTRACTION_PROMPT
+from memory import policy
 from memory.jobs.dream import (
     DreamApplyResult,
     DreamOperation,
@@ -66,6 +67,7 @@ from memory.jobs.service import (
     record_job_failure,
     release_worker_leases,
 )
+from model_service.policy import DEFAULT_SCENARIO_MAX_TOKENS
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +128,7 @@ async def extract_with_llm(
             ModelSettings(
                 model_id=prepared.model,
                 max_tokens=prepared.max_tokens,
-                timeout=settings.memory_extractor_timeout_seconds,
+                timeout=policy.EXTRACTOR_TIMEOUT_SECONDS,
                 usage=prepared.usage,
             ),
         )
@@ -149,15 +151,15 @@ async def dream_with_llm(
     options = ModelSettings(
         model_id=prepared.model,
         max_tokens=prepared.max_tokens,
-        timeout=settings.memory_dream_timeout_seconds,
+        timeout=policy.DREAM_TIMEOUT_SECONDS,
         usage=prepared.usage,
     )
     operations: list[DreamOperation] = []
     try:
-        async with model_timeout(settings.memory_dream_timeout_seconds) as bind:
+        async with model_timeout(policy.DREAM_TIMEOUT_SECONDS) as bind:
             options = bind(options)
             for allowed_ids, prompt in prompts:
-                remaining = settings.memory_dream_max_operations - len(operations)
+                remaining = policy.DREAM_MAX_OPERATIONS - len(operations)
                 if remaining <= 0:
                     break
                 instruction = DREAM_PROMPT.format(
@@ -229,6 +231,7 @@ async def prepare_extraction(
     # 配置缺失属不可重试失败,转成 Job 语义错误而非让中文 AgentException 裸抛。
     client = llm
     usage = None
+    max_tokens = DEFAULT_SCENARIO_MAX_TOKENS["memory_extractor"]
     if client is None:
         try:
             async with AsyncSessionLocal() as db:
@@ -247,6 +250,7 @@ async def prepare_extraction(
                 retryable=False,
             ) from exc
         client = resolved.client
+        max_tokens = resolved.settings.max_tokens or max_tokens
         usage = resolved.settings.for_usage(
             "memory_extractor",
             session_id=source.session_id,
@@ -256,9 +260,8 @@ async def prepare_extraction(
     model = source.job_model or getattr(client, "model", None)
     if not model:
         raise MemoryExtractionFailure("model_missing", "工作区没有可用的记忆提取模型", retryable=False)
-    max_tokens = resolved.settings.max_tokens if llm is None else 4096
     return PreparedMemoryExtraction(
-        source=source, model=model, max_tokens=max_tokens or 4096, client=client, usage=usage
+        source=source, model=model, max_tokens=max_tokens, client=client, usage=usage,
     )
 
 
@@ -272,10 +275,10 @@ async def prepare_dream(
     Revision 集合。模型端点的解析不夹在冻结的事务里；预检与冻结之间租约若已易主，冻结时报错，与模型调用前失租同类。"""
     async with AsyncSessionLocal() as db:
         ref = await read_dream_model(db, job_id, worker_id)
-    # 优先沿用 Job 冻结的模型;新入队 Job 按 memory_dream 场景解析,
-    # 不再继承 Extractor 的模型配置(2 层回落:场景覆盖 > provider 主模型)。
+    # 优先沿用 Job 冻结的模型，新任务按工作区的记忆整理场景解析。
     client = llm
     usage = None
+    max_tokens = None
     if client is None:
         try:
             async with AsyncSessionLocal() as db:
@@ -290,6 +293,7 @@ async def prepare_dream(
         except AgentException as exc:
             raise MemoryDreamFailure("model_missing", exc.message, retryable=False) from exc
         client = resolved.client
+        max_tokens = resolved.settings.max_tokens
         usage = resolved.settings.for_usage("memory_dream", task_id=job_id).usage
     model = ref.model or getattr(client, "model", None)
     if not model:
@@ -297,8 +301,9 @@ async def prepare_dream(
     async with AsyncSessionLocal() as db:
         prepared = await freeze_dream(db, job_id, worker_id, model)
         await db.commit()
-    max_tokens = resolved.settings.max_tokens if llm is None else 8192
-    return replace(prepared, client=client, usage=usage, max_tokens=max_tokens or 8192)
+    return replace(
+        prepared, client=client, usage=usage, max_tokens=max_tokens or prepared.max_tokens,
+    )
 
 
 # ---------- Job 执行 ----------
@@ -713,21 +718,17 @@ class MemoryWorker:
                 except Exception:
                     logger.exception("恢复记忆任务失败", extra={"worker_id": worker_id})
                 next_recovery = time.monotonic() + interval
-            deadline = next_recovery
-            if settings.memory_retention_enabled:
-                deadline = min(deadline, self._next_retention_at)
+            deadline = min(next_recovery, self._next_retention_at)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=deadline - time.monotonic())
         logger.info("Memory Worker已停止", extra={"worker_id": worker_id})
 
     async def _run_retention_if_due(self) -> None:
         """到点后抢周期锁，抢到才清理一批；失败只记日志，不阻断 Job 消费。"""
-        if not settings.memory_retention_enabled:
-            return
         now = time.monotonic()
         if now < self._next_retention_at:
             return
-        interval = settings.memory_retention_interval_seconds
+        interval = policy.RETENTION_INTERVAL_SECONDS
         # 先推进下次检查时间：没抢到锁或本次失败，都等满一个周期再试。
         self._next_retention_at = now + interval
         try:
@@ -781,22 +782,18 @@ async def stop_memory_worker() -> None:
 
 
 def memory_consumers() -> list[ConsumerSpec]:
-    """按启用的场景注册消费者；关闭的场景不从 JetStream 取消息。"""
+    """消费者常驻，各工作区在任务执行时独立校验策略。"""
     if _worker is None:
         raise RuntimeError("记忆任务消费者需要先启动 Memory Worker")
-    specs: list[ConsumerSpec] = []
-    if settings.memory_extraction_enabled:
-        extract = ConsumerSpec(
+    return [
+        ConsumerSpec(
             name=EXTRACT_TOPIC,
             durable="agentos-memory-extract",
             handler=partial(_worker.handle, "extract"),
-        )
-        specs.append(extract)
-    if settings.memory_dream_enabled:
-        dream = ConsumerSpec(
+        ),
+        ConsumerSpec(
             name=DREAM_TOPIC,
             durable="agentos-memory-dream",
             handler=partial(_worker.handle, "dream"),
-        )
-        specs.append(dream)
-    return specs
+        ),
+    ]

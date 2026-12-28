@@ -11,9 +11,10 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import settings
 from core.errors import AgentException
 from harness.app.ports import ModelClient, ModelUsageContext
+from harness.domain.prompts.memory_jobs import DREAM_PROMPT_VERSION
+from memory import policy
 from memory.jobs.repository import MemoryJobRepository
 from memory.models import (
     MemoryItemRecord,
@@ -24,7 +25,8 @@ from memory.models import (
 from memory.repository import MemoryDreamEntry, MemoryRepository
 from memory.schemas import MemoryDreamRollbackResponse, MemoryReference
 from memory.scope import UNASSIGNED_SCOPE, MemoryScope
-from memory.service import MEMORY_BODY_MAX_BYTES, MemoryService
+from memory.service import MEMORY_BODY_MAX_BYTES, MemoryService, read_memory_policy
+from model_service.policy import DEFAULT_SCENARIO_MAX_TOKENS
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +134,7 @@ class MemoryDreamResult(BaseModel):
 
     @model_validator(mode="after")
     def validate_operation_count(self) -> MemoryDreamResult:
-        if len(self.operations) > settings.memory_dream_max_operations:
+        if len(self.operations) > policy.DREAM_MAX_OPERATIONS:
             raise ValueError("Dream操作数量超过配置上限")
         return self
 
@@ -163,7 +165,7 @@ class PreparedDream:
     prompt_version: str
     base_catalog_version: int
     entries: tuple[MemoryDreamEntry, ...]
-    max_tokens: int = 8192
+    max_tokens: int = DEFAULT_SCENARIO_MAX_TOKENS["memory_dream"]
     client: ModelClient | None = field(default=None, repr=False, compare=False)
     usage: ModelUsageContext | None = field(default=None, repr=False, compare=False)
 
@@ -264,6 +266,12 @@ class MemoryDreamService:
         self.job_repo = MemoryJobRepository(db)
         self.memory_repo = MemoryRepository(db)
 
+    async def require_enabled(self, workspace_id: UUID, *, lock: bool = False) -> None:
+        """预检、快照冻结和结果写回各自核对工作区策略。"""
+        options = await read_memory_policy(self.db, workspace_id, lock=lock)
+        if options is None or not options.dream_enabled:
+            raise MemoryDreamFailure("dream_disabled", "工作区已停用自动整理", retryable=False)
+
     async def load_source(self, job_id: UUID, worker_id: str, *, lock: bool = True) -> DreamSource:
         """校验 Lease，读取目标 Space 与允许整理的条目，输入超限时整体失败。
 
@@ -281,6 +289,7 @@ class MemoryDreamService:
         space = await self.memory_repo.get_space_for_worker(job.space_id)
         if space is None:
             raise MemoryDreamFailure("space_missing", "Dream目标空间不存在", retryable=False)
+        await self.require_enabled(space.workspace_id)
 
         entries = tuple(
             await self.memory_repo.list_active_dream_entries(
@@ -323,8 +332,7 @@ class MemoryDreamService:
             user_id=space.user_id,
             workspace_id=space.workspace_id,
             model=model,
-            max_tokens=8192,
-            prompt_version=job.prompt_version or settings.memory_dream_prompt_version,
+            prompt_version=job.prompt_version or DREAM_PROMPT_VERSION,
             base_catalog_version=space.catalog_version,
             entries=entries,
         )
@@ -1020,7 +1028,7 @@ class MemoryDreamService:
             groups.setdefault(entry.scope, []).append(entry)
 
         prompts: list[tuple[frozenset[UUID], str]] = []
-        remaining = settings.memory_dream_max_input_chars
+        remaining = policy.DREAM_MAX_INPUT_CHARS
         for group in sorted(groups.values(), key=len, reverse=True):
             prompt = json.dumps(cls._prompt_payload(group), ensure_ascii=False)
             remaining -= len(prompt)

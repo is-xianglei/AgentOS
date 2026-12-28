@@ -17,6 +17,7 @@ from core.storage_names import (
     StorageName,
     redis_prefix,
 )
+from memory.policy import RETENTION_INTERVAL_SECONDS
 
 _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _FIELDS = {
@@ -71,7 +72,7 @@ def _redis_description(entry: StorageName, kind: str | None) -> str:
     if entry == TEAM_EVENTS:
         return f"{text}每次通知后保留 {settings.run_stream_ttl_seconds} 秒。"
     if entry == RETENTION_LOCK:
-        return f"{text}清理间隔为 {settings.memory_retention_interval_seconds} 秒。"
+        return f"{text}清理间隔为 {RETENTION_INTERVAL_SECONDS} 秒。"
     if entry == ONTOLOGY_CACHE and kind in _ONTOLOGY_QUERIES:
         ttl = settings.ontology_cache_ttl_seconds
         if kind in ("overview", "runtime_summary"):

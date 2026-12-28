@@ -39,8 +39,8 @@ uv run python -m core.storage_catalog 'dataset/pipeline/12/dry-run/preview-id.js
 
 两个 Stream 默认按 `AGENTOS_RUN_STREAM_MAXLEN=5000` 近似裁剪。Stream 游标为 `毫秒-序号`，
 不同于事件里的 `sequence`。运行快照在关键事件和间隔检查点写入，不一定覆盖最新一条事件。
-`AGENTOS_RUN_STREAM_TTL_SECONDS` 控制事件保留时间，`AGENTOS_MEMORY_RETENTION_INTERVAL_SECONDS`
-控制清理周期。异常中断可能留下无 TTL 的运行键，不能仅凭无 TTL 判定它们已废弃。
+`AGENTOS_RUN_STREAM_TTL_SECONDS` 控制事件保留时间。记忆清理每小时扫描一次，按工作区的
+清理开关和保留期限处理。异常中断可能留下无 TTL 的运行键，不能仅凭无 TTL 判定它们已废弃。
 
 | 本体缓存 `kind` 和参数（首项均为工作区 ID，此处省略） | 存的结果 | TTL 配置（`AGENTOS_ONTOLOGY_CACHE_` 后缀） |
 |---|---|---|

@@ -1,6 +1,7 @@
 """工作区域的数据层：工作区与成员的业务规则；模块末尾是 HTTP 接口经 AsyncSession 直接执行的数据库操作。"""
 
 import hashlib
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ from workspace.repository import (
     WorkspaceInvitationRepository,
 )
 from workspace.schemas import (
+    DEFAULT_MEMORY_SETTINGS,
     WorkspaceCreateRequest,
     WorkspaceInvitationCreatedResponse,
     WorkspaceInvitationLinkPageResponse,
@@ -37,8 +39,11 @@ from workspace.schemas import (
     WorkspaceMemberGroupSummary,
     WorkspaceMemberPageResponse,
     WorkspaceMemberResponse,
+    WorkspaceMemorySettings,
     WorkspaceResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 # 工作区名称与标识的唯一索引（含已软删除的工作区）：建工作区与注册按它识别冲突（flush 抛 IntegrityError），
 # 不靠先查后插。
@@ -362,8 +367,14 @@ class WorkspaceService(MembershipService):
         await self.invitation_repo.update_join_request(request)
         return self._join_request_response(request, user)
 
-    async def _require_available_workspace(self, workspace_id: UUID) -> WorkspaceRecord:
-        workspace = await self.repo.get_by_id(workspace_id)
+    async def _require_available_workspace(
+        self, workspace_id: UUID, *, lock_settings: bool = False,
+    ) -> WorkspaceRecord:
+        if lock_settings:
+            # 通用设置与记忆策略共用 JSONB 列，拿到锁后必须刷新再合并。
+            workspace = await self.repo.lock(workspace_id, refresh=True)
+        else:
+            workspace = await self.repo.get_by_id(workspace_id)
         if workspace is None or workspace.is_deleted:
             raise AgentException.message(
                 "工作区不存在",
@@ -516,6 +527,59 @@ class WorkspaceService(MembershipService):
         memberships = await self.list_user_workspace_memberships(user_id)
         return [member.workspace for member in memberships]
 
+    @staticmethod
+    def _memory_policy(settings: dict[str, Any]) -> WorkspaceMemorySettings:
+        if not isinstance(settings, dict):
+            raise ValueError("工作区设置应为对象")
+        if "memory" not in settings:
+            return DEFAULT_MEMORY_SETTINGS
+        return WorkspaceMemorySettings.model_validate(settings["memory"])
+
+    async def get_memory_settings(
+        self, workspace_id: UUID, *, lock: bool = False,
+    ) -> WorkspaceMemorySettings:
+        """管理员与记忆运行时共用同一套工作区策略，只在未配置时使用系统默认值。"""
+        rows = await self.repo.read_active_settings({workspace_id}, lock=lock)
+        if workspace_id not in rows:
+            raise AgentException.message(
+                "工作区不存在或已停用", status_code=404, error_code="WORKSPACE_NOT_FOUND",
+            )
+        try:
+            return self._memory_policy(rows[workspace_id])
+        except ValueError as exc:
+            raise AgentException.message(
+                "工作区长期记忆设置无效，请由管理员重新保存",
+                status_code=409,
+                error_code="MEMORY_SETTINGS_INVALID",
+            ) from exc
+
+    async def get_memory_settings_by_ids(
+        self, workspace_ids: set[UUID], *, lock: bool = False,
+    ) -> dict[UUID, WorkspaceMemorySettings]:
+        """批量任务跳过不可用的工作区和损坏的配置，避免意外按默认期限物理清理。"""
+        rows = await self.repo.read_active_settings(workspace_ids, lock=lock)
+        result: dict[UUID, WorkspaceMemorySettings] = {}
+        for workspace_id, settings in rows.items():
+            try:
+                result[workspace_id] = self._memory_policy(settings)
+            except ValueError as exc:
+                logger.warning(
+                    "工作区长期记忆设置无效，跳过批量处理，工作区 ID=%s，错误类型=%s",
+                    workspace_id,
+                    type(exc).__name__,
+                    extra={"workspace_id": str(workspace_id)},
+                )
+        return result
+
+    async def save_memory_settings(
+        self, workspace_id: UUID, policy: WorkspaceMemorySettings,
+    ) -> WorkspaceMemorySettings:
+        """仅由 memory.manage 专属入口调用，保留其余工作区设置。"""
+        workspace = await self._require_available_workspace(workspace_id, lock_settings=True)
+        workspace.settings["memory"] = policy.model_dump()
+        await self.repo.update(workspace)
+        return policy
+
     async def update_workspace(
         self,
         workspace_id: UUID,
@@ -529,10 +593,23 @@ class WorkspaceService(MembershipService):
     ) -> WorkspaceRecord:
         """部分更新工作区，要求编辑权限；未传的字段保持不变。
 
-        display_name 不可清空，传 None 时忽略；settings 传 None 时重置为空字典。
+        display_name 不可清空，传 None 时忽略。settings 传 None 只清空通用设置。
         """
         await self.authz.require(workspace_id, actor_user_id, Permission.WORKSPACE_UPDATE)
-        workspace = await self.get_workspace(workspace_id)
+        if isinstance(settings, _Unset):
+            workspace = await self.get_workspace(workspace_id)
+        else:
+            public_settings = dict(settings or {})
+            if "memory" in public_settings:
+                raise AgentException.message(
+                    "请通过长期记忆设置页面修改记忆策略",
+                    {"field": "settings.memory"},
+                    status_code=400,
+                )
+            workspace = await self._require_available_workspace(workspace_id, lock_settings=True)
+            if "memory" in workspace.settings:
+                public_settings["memory"] = workspace.settings["memory"]
+            workspace.settings = public_settings
         if not isinstance(display_name, _Unset) and display_name is not None:
             workspace.display_name = display_name
         if not isinstance(logo_url, _Unset):
@@ -543,8 +620,6 @@ class WorkspaceService(MembershipService):
             workspace.company_size = company_size
         if not isinstance(billing_email, _Unset):
             workspace.billing_email = billing_email
-        if not isinstance(settings, _Unset):
-            workspace.settings = settings or {}
         return await self.repo.update(workspace)
 
     async def delete_workspace(self, workspace_id: UUID, actor_user_id: UUID) -> None:

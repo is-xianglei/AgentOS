@@ -24,6 +24,7 @@ class Permission(StrEnum):
     ARTIFACT_WRITE = "artifact.write"
     MEMORY_READ = "memory.read"
     MEMORY_WRITE = "memory.write"
+    MEMORY_MANAGE = "memory.manage"
     APPLICATION_READ = "application.read"
     APPLICATION_WRITE = "application.write"
     AGENT_READ = "agent.read"
@@ -42,6 +43,7 @@ class Permission(StrEnum):
     MCP_MANAGE = "mcp.manage"
     MODEL_READ = "model.read"
     MODEL_MANAGE = "model.manage"
+    MAIL_MANAGE = "mail.manage"
     DATASET_READ = "dataset.read"
     DATASET_WRITE = "dataset.write"
     DATASET_EXPORT = "dataset.export"
@@ -83,6 +85,7 @@ PERMISSION_CATALOG: tuple[tuple[Permission, str, str, bool], ...] = (
     (Permission.ARTIFACT_WRITE, "制品", "上传制品", True),
     (Permission.MEMORY_READ, "记忆", "读取记忆", True),
     (Permission.MEMORY_WRITE, "记忆", "维护记忆", True),
+    (Permission.MEMORY_MANAGE, "记忆", "管理工作区长期记忆", False),
     (Permission.APPLICATION_READ, "应用", "查看应用与构建日志", True),
     (Permission.APPLICATION_WRITE, "应用", "开发及构建应用", True),
     (Permission.AGENT_READ, "Agent", "查看 Agent", True),
@@ -101,6 +104,7 @@ PERMISSION_CATALOG: tuple[tuple[Permission, str, str, bool], ...] = (
     (Permission.MCP_MANAGE, "MCP", "管理共享 MCP 服务", True),
     (Permission.MODEL_READ, "模型", "查看和设置会话模型偏好", True),
     (Permission.MODEL_MANAGE, "模型", "管理工作区模型供应商与场景", False),
+    (Permission.MAIL_MANAGE, "邮件", "管理工作区邮件服务", False),
     (Permission.DATASET_READ, "数据集", "查看数据集", True),
     (Permission.DATASET_WRITE, "数据集", "创建与维护数据集", True),
     (Permission.DATASET_EXPORT, "数据集", "导出数据集", True),

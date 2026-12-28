@@ -14,9 +14,9 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import settings
 from core.errors import AgentException
 from harness.domain.memory import TurnRef
+from memory import policy
 from memory.models import MemoryRevisionRecord, TurnMemoryContextRecord
 from memory.recall.repository import (
     MemoryLexicalCandidate,
@@ -272,7 +272,7 @@ class MemoryRecallService:
 
         selected: list[MemoryRevisionRecord] = []
         blocks: list[str] = []
-        for revision in revisions[: settings.memory_recall_max_items]:
+        for revision in revisions[: policy.RECALL_MAX_ITEMS]:
             block = self._render_memory_block(revision)
             block_bytes = len(block.encode("utf-8"))
             if revision.id in surfaced_ids:
@@ -280,7 +280,7 @@ class MemoryRecallService:
                 selected.append(revision)
                 blocks.append(block)
                 continue
-            if used_bytes + block_bytes > settings.memory_session_max_bytes:
+            if used_bytes + block_bytes > policy.SESSION_MAX_BYTES:
                 # 放不下的跳过，后面体积更小的 Revision 仍可能放得下。
                 continue
             selected.append(revision)
@@ -300,7 +300,7 @@ class MemoryRecallService:
     @staticmethod
     def _render_memory_block(revision: MemoryRevisionRecord) -> str:
         """渲染单条 Memory：先按行数截断、去掉控制字符，再转义并按字节截断。"""
-        lines = revision.body.splitlines()[: settings.memory_recall_item_max_lines]
+        lines = revision.body.splitlines()[: policy.RECALL_ITEM_MAX_LINES]
         body = "\n".join(lines)
         # 只保留换行和制表符，其余控制字符（Cc 类）一律去掉。
         body = "".join(
@@ -308,7 +308,7 @@ class MemoryRecallService:
         )
         escaped = MemoryRecallService._escape_truncate_utf8(
             body,
-            settings.memory_recall_item_max_bytes,
+            policy.RECALL_ITEM_MAX_BYTES,
         )
         return (
             f'  <memory id="{revision.memory_id}" type="{revision.memory_type}" '
@@ -334,7 +334,7 @@ class MemoryRecallService:
     @staticmethod
     def _limit_recent_texts(values: list[str]) -> list[str]:
         """从最近一条往前取，总字符数不超过上限；超长的那条只保留末尾部分。"""
-        remaining = settings.memory_selector_query_max_chars
+        remaining = policy.SELECTOR_QUERY_MAX_CHARS
         selected: list[str] = []
         for value in reversed(values):
             if remaining <= 0:
@@ -361,7 +361,7 @@ class MemoryRecallService:
             if score > 0:
                 scored.append((score, candidate.entry.memory_key, candidate.entry.id))
         scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-        return [item[2] for item in scored[: settings.memory_recall_max_items]]
+        return [item[2] for item in scored[: policy.RECALL_MAX_ITEMS]]
 
     @staticmethod
     def _tokens(value: str) -> set[str]:

@@ -845,10 +845,10 @@ launching / running：
    否则以 root 写入 `/opt/agentos/skills/.<name>.<hash>.tmp/`，再原子改名。目录对 agent 只读。
 3. 以 `CommandSpec` 启动：命令为 `<解释器> /opt/agentos/skills/<name>/<脚本相对路径> <args>`，
    cwd 为 `/workspace`，环境变量 `SKILL_DIR` 指向技能目录。stdin 经助手的 `--stdin-b64` 传入。
-4. 前台等待，期限为 `AGENTOS_SKILL_EXEC_TIMEOUT`。replay 改为 reconcile，做法与 Bash 相同。
+4. 脚本通过权限、路径和解释器校验后即可执行，沿用沙箱的默认命令时限和输出上限。
+   超过前台等待窗口后转入后台，重放时与 Bash 一样按命令 ID 对账。
 
 行为变化：cwd 原来是技能根目录（临时目录、可写），现在是 `/workspace`；技能目录只读。
-`AGENTOS_SKILL_EXEC_MAX_OUTPUT` 删除，改用沙箱统一的输出上限；`AGENTOS_SKILL_EXEC_ENABLED`、`AGENTOS_SKILL_EXEC_TIMEOUT` 保留。
 
 ### 8.5 档位与 VM 内用户（D4）
 
@@ -1089,8 +1089,8 @@ MicroVM 有独立的内核、文件系统和网络。一台 VM 只属于一个�
 | `AGENTOS_SANDBOX_ALLOW_INTERNET` | 必填 | 是否允许出公网 |
 | `AGENTOS_SANDBOX_DENY_OUT` | 空 | 逗号分隔的 CIDR；部署时必须写上 AgentOS 自身的内网段 |
 | `AGENTOS_SANDBOX_ALLOW_OUT` | 空 | 逗号分隔的 CIDR 或主机名 |
-| `AGENTOS_SANDBOX_BASH_YIELD_SECONDS` | 60 | Bash 同步等待窗口 |
-| `AGENTOS_SANDBOX_COMMAND_DEFAULT_TIMEOUT_SECONDS` | 600 | 省略 timeout 时的执行期限 |
+| `AGENTOS_SANDBOX_BASH_YIELD_SECONDS` | 60 | Bash 和 SkillRun 的前台等待窗口 |
+| `AGENTOS_SANDBOX_COMMAND_DEFAULT_TIMEOUT_SECONDS` | 600 | SkillRun 和未指定 timeout 的 Bash 命令的执行期限 |
 | `AGENTOS_SANDBOX_COMMAND_MAX_TIMEOUT_SECONDS` | 7200 | 执行期限上限 |
 | `AGENTOS_SANDBOX_OUTPUT_LIMIT_CHARS` | 30000 | 单次交给模型的输出上限 |
 | `AGENTOS_SANDBOX_COMMAND_LOG_MAX_BYTES` | 67108864 | 单个日志文件上限，超出即停止命令 |
@@ -1102,8 +1102,6 @@ MicroVM 有独立的内核、文件系统和网络。一台 VM 只属于一个�
 | `AGENTOS_CUBE_ALLOW_INSECURE_HTTP` | false | 是否允许 http 的 CubeAPI 地址（实现时新增，取代「生产环境」的判断） |
 | `AGENTOS_SANDBOX_HOST_ROOT` | driver=host 时必填 | host 驱动的会话目录根 |
 | `AGENTOS_SANDBOX_HOST_HELPER_TIMEOUT_SECONDS` | 30 | host 驱动单次调用命令助手的时限（正整数秒） |
-
-删除：`AGENTOS_SKILL_EXEC_MAX_OUTPUT`。保留：`AGENTOS_SKILL_EXEC_ENABLED`、`AGENTOS_SKILL_EXEC_TIMEOUT`。
 
 Settings 的校验：按驱动检查必填项，错误信息点名配置键；`DENY_OUT` / `ALLOW_OUT` 逐项解析；cube 驱动的 URL 在生产环境必须是 https。
 

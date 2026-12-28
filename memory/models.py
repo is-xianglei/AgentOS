@@ -22,6 +22,7 @@ from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base, UUIDPrimaryKey
+from memory import policy
 from memory.scope import MemoryScopeKind
 
 
@@ -474,7 +475,7 @@ class MemoryJobRecord(Base):
     )
     max_attempts: Mapped[int] = mapped_column(
         Integer,
-        default=5,
+        default=policy.JOB_MAX_ATTEMPTS,
         comment="最大尝试次数",
     )
     available_at: Mapped[datetime] = mapped_column(

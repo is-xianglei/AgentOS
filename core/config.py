@@ -80,15 +80,6 @@ class Settings(BaseSettings):
     # {public_base_url}/mcp/oauth/callback、CIMD 的 client_id 和注册邀请邮件中的链接。
     public_base_url: str | None = None
 
-    # --- 注册邀请邮件 --------------------------------------------------------
-    smtp_host: str | None = None
-    smtp_port: int = Field(default=587, ge=1, le=65535)
-    smtp_username: str | None = None
-    smtp_password: SecretStr | None = None
-    smtp_from_email: EmailStr | None = None
-    smtp_security: Literal["starttls", "tls"] = "starttls"
-    smtp_timeout_seconds: int = Field(default=10, gt=0)
-
     # --- 数据库 --------------------------------------------------------------
     database_url: str | None = None
     # pytest 专用库：tests/conftest.py 在建引擎之前把 database_url 换成它；未配置或与开发库相同则拒绝启动。
@@ -129,11 +120,6 @@ class Settings(BaseSettings):
 
     # --- 调试 / 多实例 ---------------------------------------------------------
     instance_id: str | None = None
-
-    # --- skill 脚本执行 -----------------------
-    # 脚本在会话沙箱里执行,输出上限沿用沙箱统一的 sandbox_output_limit_chars。
-    skill_exec_enabled: bool = True
-    skill_exec_timeout: int = Field(default=30, ge=1)  # 单次执行期限(秒)
 
     # --- 会话沙箱(docs/sandbox-design.md 第 13 节) -----------------------
     # 驱动: cube / host(host 只用于开发,没有隔离)。必填:未配置或取值不认识时,用到沙箱即报中文错误,不回落。
@@ -227,43 +213,6 @@ class Settings(BaseSettings):
     # Fernet 主密钥，独立于 JWT 密钥；生产环境必须由密钥管理服务注入。
     datasource_encryption_key: SecretStr | None = None
 
-    # --- 长期 Memory -----------------------
-    # Selector/Extractor/Dream 的模型和输出上限由工作区模型管理配置。
-    memory_selector_timeout_seconds: float = 5.0
-    memory_selector_query_max_chars: int = 12_000
-    memory_recall_max_items: int = 5
-    memory_recall_item_max_bytes: int = 4 * 1024
-    memory_recall_item_max_lines: int = 200
-    memory_session_max_bytes: int = 60 * 1024
-    memory_extraction_enabled: bool = True
-    memory_extraction_inline: bool = True
-    memory_extractor_timeout_seconds: float = 20.0
-    memory_extractor_prompt_version: str = "v1"
-    memory_extractor_max_messages: int = 10
-    memory_extractor_max_chars: int = 20_000
-    memory_extractor_max_items: int = 5
-    memory_job_max_attempts: int = 5
-    memory_job_lease_seconds: int = 300
-    memory_job_claim_batch_size: int = 10
-    memory_dream_enabled: bool = True
-    memory_dream_timeout_seconds: float = 60.0
-    memory_dream_prompt_version: str = "v1"
-    memory_dream_min_items: int = 10
-    memory_dream_min_sessions: int = 5
-    memory_dream_interval_seconds: int = 24 * 60 * 60
-    memory_dream_scan_interval_seconds: int = 60 * 60
-    memory_dream_lease_seconds: int = 60 * 60
-    memory_dream_max_input_chars: int = 120_000
-    memory_dream_max_operations: int = 100
-    memory_retention_enabled: bool = True
-    memory_archived_item_retention_days: int = Field(default=90, ge=0, le=36_500)
-    memory_terminal_job_retention_days: int = Field(default=30, ge=0, le=36_500)
-    memory_retention_batch_size: int = Field(default=100, ge=1, le=10_000)
-    memory_retention_interval_seconds: int = Field(default=60 * 60, ge=1)
-    memory_rollout_salt: str = "agentos-memory-v1"
-    memory_recall_rollout_percent: int = Field(default=0, ge=0, le=100)
-    memory_dream_rollout_percent: int = Field(default=0, ge=0, le=100)
-
     # --- JWT 认证 -----------------------
     jwt_secret_key: str
     jwt_algorithm: str = "HS256"
@@ -346,10 +295,6 @@ class Settings(BaseSettings):
         "cube_template_id",
         "cube_proxy_node_ip",
         "sandbox_allow_internet",
-        "smtp_host",
-        "smtp_username",
-        "smtp_password",
-        "smtp_from_email",
         mode="before",
     )
     @classmethod

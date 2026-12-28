@@ -5,8 +5,9 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import settings
+from memory import policy
 from memory.repository import MemoryPhysicalDeleteCounts, MemoryRepository
+from workspace.service import WorkspaceService
 
 _ARCHIVED_ITEM_DAYS_KEY = "archived_item_retention_days"
 _TERMINAL_JOB_DAYS_KEY = "terminal_job_retention_days"
@@ -23,10 +24,11 @@ class MemoryRetentionResult:
 
 
 class MemoryRetentionService:
-    """按 Space 设置或全局默认值批量执行 Memory 保留策略。"""
+    """工作区控制清理开关和默认期限，保留空间原有的自定义期限。"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession) -> None:
         self.repo = MemoryRepository(db)
+        self.workspaces = WorkspaceService(db)
 
     async def cleanup_batch(
         self,
@@ -40,7 +42,7 @@ class MemoryRetentionService:
         effective_now = now or datetime.now(UTC)
         effective_batch_size = batch_size
         if effective_batch_size is None:
-            effective_batch_size = settings.memory_retention_batch_size
+            effective_batch_size = policy.RETENTION_BATCH_SIZE
         if effective_batch_size < 1:
             raise ValueError("Memory保留策略批量大小必须大于0")
 
@@ -61,14 +63,20 @@ class MemoryRetentionService:
             )
             if not spaces:
                 break
+            # 每页一次查询。清理与管理员修改策略按工作区串行，避免按过期配置删除数据。
+            workspace_ids = {space.workspace_id for space in spaces}
+            policies = await self.workspaces.get_memory_settings_by_ids(workspace_ids, lock=True)
             for space in spaces:
                 spaces_scanned += 1
                 current_space_id = space.id
+                options = policies.get(space.workspace_id)
+                if options is None or not options.retention_enabled:
+                    continue
                 if remaining_items > 0:
                     item_days = self._retention_days(
                         space.settings,
                         _ARCHIVED_ITEM_DAYS_KEY,
-                        settings.memory_archived_item_retention_days,
+                        options.archived_item_retention_days,
                     )
                     item_counts = await self.repo.purge_archived_items_before(
                         space.id,
@@ -81,7 +89,7 @@ class MemoryRetentionService:
                     job_days = self._retention_days(
                         space.settings,
                         _TERMINAL_JOB_DAYS_KEY,
-                        settings.memory_terminal_job_retention_days,
+                        options.terminal_job_retention_days,
                     )
                     job_counts = await self.repo.purge_terminal_jobs_before(
                         space.id,
@@ -118,7 +126,7 @@ class MemoryRetentionService:
         key: str,
         default: int,
     ) -> int:
-        """读取 Space 自定义保留天数；类型或范围不合法时回落到全局配置。"""
+        """读取空间自定义保留天数，类型或范围不合法时使用工作区策略。"""
         value = space_settings.get(key, default)
         # bool 是 int 的子类，需单独排除 true/false 被当成 1/0 天。
         if isinstance(value, bool) or not isinstance(value, int):

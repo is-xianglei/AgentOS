@@ -24,7 +24,7 @@ from uuid import UUID
 import yaml
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import SKILL_EXEC_INTERPRETERS, settings
+from core.config import SKILL_EXEC_INTERPRETERS
 from core.errors import AgentException
 from skill import service as skill_scripts
 from skill.bundle import (
@@ -433,12 +433,6 @@ async def prepare_script(
 
     skill 内容在调用方（工具执行器）的事务里取出；名称与路径都按 bundle 规则规范化，不越出技能根。
     """
-    if not settings.skill_exec_enabled:
-        raise AgentException.message(
-            "skill 脚本执行已被禁用(AGENTOS_SKILL_EXEC_ENABLED=false)",
-            status_code=403,
-            error_code="SKILL_SCRIPT_EXECUTION_DISABLED",
-        )
     rel = normalize_relative_path(relative_path)
     if not rel.startswith("scripts/"):
         raise AgentException.message(

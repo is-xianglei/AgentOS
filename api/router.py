@@ -16,6 +16,7 @@ from datasource import api as datasource_api
 from department import api as department_api
 from group import api as group_api
 from interaction import api as interaction_api
+from mail_service import api as mail_service_api
 from market import api as market_api
 from mcp_server import api as mcp_server_api
 from memory import api as memory_api
@@ -51,6 +52,9 @@ _ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
 
 api_router = APIRouter(prefix="/api", responses=_ERROR_RESPONSES)
 api_router.include_router(authorization_api.router, tags=["authorization"])
+api_router.include_router(
+    mail_service_api.router, prefix="/workspaces/{workspace_id}/mail", tags=["mail"],
+)
 api_router.include_router(model_service_api.router, prefix="/models", tags=["models"])
 api_router.include_router(model_usage_api.router, prefix="/me/model-usage", tags=["model usage"])
 api_router.include_router(agent_api.router, prefix="/agents", tags=["agents"])

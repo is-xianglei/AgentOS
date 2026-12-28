@@ -18,7 +18,6 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from core.config import settings
 from core.errors import AgentException
 from harness.adapters.tools.builtin.bash import (
     reconcile_command,
@@ -290,7 +289,7 @@ class SkillRunTool(PydanticTool[SkillRunInput], Reconcilable):
             view = await sandbox.run_command(
                 command,
                 cwd=None,
-                timeout_seconds=settings.skill_exec_timeout,
+                timeout_seconds=None,
                 background=False,
                 stdin=None if args.stdin is None else args.stdin.encode("utf-8"),
                 env={"SKILL_DIR": root},
