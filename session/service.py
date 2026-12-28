@@ -547,6 +547,12 @@ class SessionService(SessionQueueService):
             for session, turn_status, end_reason in rows
         ]
 
+    async def active_application_session_id(
+        self, workspace_id: UUID, user_id: UUID, version_id: UUID, *, development: bool
+    ) -> UUID | None:
+        kind = APPLICATION_DEVELOPMENT_KIND if development else APPLICATION_RUNTIME_KIND
+        return await self.repo.active_application_session_id(workspace_id, user_id, version_id, kind)
+
     async def list_application_sessions(
         self,
         user_id: UUID,
@@ -1153,7 +1159,7 @@ class SessionService(SessionQueueService):
     async def delete_application_development_sessions(
         self, workspace_id: UUID, version_id: UUID
     ) -> int:
-        """发布草稿时释放并软删除仍归属该草稿的开发会话。"""
+        """发布或删除草稿时释放并软删除仍归属该草稿的开发会话。"""
         session_ids = await self.repo.list_application_development_session_ids(
             workspace_id, version_id
         )

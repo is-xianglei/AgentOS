@@ -264,6 +264,7 @@ async def validate_definition(
     definition: ApplicationDefinition | dict[str, Any],
     *,
     require_compatible: bool = False,
+    expected_ontology_ids: set[UUID] | None = None,
 ) -> ApplicationDefinition:
     """保存时针对固定结构校验，发布与回滚时同时核对正式投影。"""
     try:
@@ -276,6 +277,11 @@ async def validate_definition(
     by_owner = {item.ontology_id: item for item in contracts.values()}
     if not contracts or len(by_owner) != len(ontology_release_ids):
         raise AgentException.message("本体发布版不存在或重复绑定了同一本体", status_code=422)
+    if expected_ontology_ids is not None and by_owner.keys() != expected_ontology_ids:
+        raise AgentException.message(
+            "开发新版只能更换源版本已绑定本体的发布版，不能增删或替换本体",
+            status_code=422,
+        )
     if require_compatible and any(x.current_snapshot is None for x in contracts.values()):
         raise AgentException.message(
             "绑定的本体正式投影不可用",

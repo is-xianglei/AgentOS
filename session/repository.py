@@ -243,6 +243,31 @@ class SessionRepository:
             )
         return [(row[0], row[1], row[2], row[3], row[4]) for row in await self.db.execute(stmt)]
 
+    async def active_application_session_id(
+        self, workspace_id: UUID, user_id: UUID, version_id: UUID, kind: str
+    ) -> UUID | None:
+        """独立窗口只复用本人仍活跃的实际绑定，不依赖历史元数据或共享会话。"""
+        session = SessionRecord
+        context = SessionContextRecord
+        stmt = (
+            select(session.id)
+            .join(context, context.session_id == session.id)
+            .where(
+                session.workspace_id == workspace_id,
+                session.user_id == user_id,
+                session.lifecycle == "active",
+                session.is_deleted.is_(False),
+                context.target_kind == APPLICATION_TARGET_KIND,
+                context.target_id == version_id,
+                context.kind == kind,
+                context.status == "active",
+                context.is_deleted.is_(False),
+            )
+            .order_by(session.last_active_at.desc(), session.id.desc())
+            .limit(1)
+        )
+        return await self.db.scalar(stmt)
+
     async def list_application_development_session_ids(
         self, workspace_id: UUID, version_id: UUID
     ) -> builtins.list[UUID]:

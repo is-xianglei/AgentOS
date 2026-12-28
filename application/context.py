@@ -11,7 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application.actions import read_editable_source
-from application.runtime_context import APPLICATION_PREVIEW_TOOLS, collaboration_pages
+from application.runtime_context import (
+    APPLICATION_PREVIEW_TOOLS,
+    collaboration_pages,
+    create_bound_runtime_session,
+)
+from application.schemas import ApplicationWindowResponse
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
@@ -30,6 +35,7 @@ from session.schemas import SessionResponse
 from session.service import SessionContextView, SessionService
 
 if TYPE_CHECKING:
+    from application.runtime_service import RuntimeMode
     from application.service import ApplicationDevelopmentContext
     from harness.domain.tool import ToolContext
 
@@ -107,6 +113,47 @@ async def create_development_session(
     session = await service.create(user_id=user_id, workspace_id=workspace_id)
     await _bind(service, session.id, user_id, workspace_id, target)
     return await service.response(session, user_id, workspace_id)
+
+
+async def open_application_window(
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+    application_id: UUID,
+    version_id: UUID,
+    mode: RuntimeMode,
+) -> ApplicationWindowResponse:
+    """独立窗口固定访问模式。先锁定并授权目标，再复用会话，刷新时不会重复建会话。"""
+    from application.runtime_service import ApplicationRuntimeService
+    from application.service import ApplicationService
+
+    draft = None
+    if mode == "development":
+        await AuthorizationService(db).require(workspace_id, user_id, Permission.APPLICATION_WRITE)
+        draft = await ApplicationService(db).get_development_context(
+            workspace_id, user_id, application_id, version_id, lock=True
+        )
+        name = draft.name
+    else:
+        version_id, name = await ApplicationRuntimeService(db).production_target(
+            workspace_id, user_id, application_id, version_id
+        )
+
+    service = SessionService(db)
+    session_id = await service.active_application_session_id(
+        workspace_id, user_id, version_id, development=draft is not None
+    )
+    if session_id is None:
+        if draft is not None:
+            session = await service.create(user_id=user_id, workspace_id=workspace_id)
+            session_id = session.id
+            await _bind(service, session_id, user_id, workspace_id, draft)
+        else:
+            runtime = await create_bound_runtime_session(
+                service, user_id, workspace_id, application_id, version_id
+            )
+            session_id = runtime.id
+    return ApplicationWindowResponse(application_name=name, session_id=session_id)
 
 
 async def _resolve_target(

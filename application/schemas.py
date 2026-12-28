@@ -68,6 +68,11 @@ class ApplicationResponse(BaseModel):
     ontology_bindings: list[ApplicationOntologyBinding]
 
 
+class ApplicationWindowResponse(BaseModel):
+    application_name: str
+    session_id: UUID
+
+
 class ApplicationSessionGroupResponse(BaseModel):
     """应用会话侧栏使用的非空应用分组。"""
 
@@ -86,6 +91,10 @@ class SourceResponse(BaseModel):
 class ApplicationDevelopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version_number: VersionNumber | None = None
+    ontology_release_ids: ReleaseIds | None = Field(
+        default=None,
+        description="省略时继承源版本绑定。指定时须为源版本的每个本体各选一个发布版。",
+    )
 
 
 class ApplicationDraftSaveRequest(BaseModel):

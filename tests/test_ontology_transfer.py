@@ -23,6 +23,7 @@ from core.errors import AgentException
 from database.engine import build_engine
 from dataset.models import DatasetRecord, DatasetVersionRecord
 from ontology import actions, service, snapshot
+from ontology.exploration.canvas import canvas_from_snapshot
 from ontology.models import OntologyDomainRecord, OntologyRecord, OntologyVersionRecord
 from ontology.schemas import DraftCreateRequest
 from ontology.transfer import parse_package, restore_semantic
@@ -174,6 +175,35 @@ def test_package_versions_and_invalid_values(package: dict[str, Any]) -> None:
     package["instances"]["objects"][0]["properties"]["code"] = "\0"
     with pytest.raises(AgentException):
         parse_package(package)
+
+
+def test_imported_numbers_on_exploration_canvas(package: dict[str, Any]) -> None:
+    """没有业务画布的导入包从结构初始化，数值属性和动作参数沿用同一转换规则。"""
+    package["semantic"] = None
+    structure = package["structure"]
+    structure["object_types"][0]["properties"][1]["type"] = "number"
+    structure["actions"][0]["parameters"] = [
+        {"id": "amount", "name": "amount", "type": "number", "required": True},
+        {"id": "count", "name": "count", "type": "integer"},
+    ]
+    imported, _ = parse_package(package)
+    before = deepcopy(imported.structure)
+    canvas = canvas_from_snapshot(imported.structure)
+    attributes = canvas["objects"][0]["attributes"]
+    inputs = canvas["behaviors"][0]["inputs"]
+    assert [field["type_hint"] for field in attributes] == ["string", "decimal"]
+    assert [field["type_hint"] for field in inputs] == ["decimal", "integer"]
+    assert inputs[0]["required"] is True
+    assert imported.structure == before
+
+
+def test_unknown_snapshot_type_still_fails_canvas_validation(package: dict[str, Any]) -> None:
+    structure = package["structure"]
+    structure["object_types"][0]["properties"][0]["type"] = "unknown"
+    with pytest.raises(AgentException) as error:
+        canvas_from_snapshot(structure)
+    assert error.value.error_code == "exploration_canvas_invalid"
+    assert error.value.details["field"] == "attributes.0.type_hint"
 
 
 async def _verify_http(

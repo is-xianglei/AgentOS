@@ -340,9 +340,36 @@ class ApplicationService:
             workspace_id, user_id, application_id, lock=True
         )
         deleted_at = datetime.now(UTC)
-        await self.repo.cancel_active_builds(application.id, deleted_at)
+        drafts = await self.repo.lock_drafts(application.id)
+        await self.repo.delete_drafts(drafts, deleted_at, deleting_application=True)
         application.is_deleted = True
         application.deleted_at = deleted_at
+
+    async def delete_version(
+        self,
+        workspace_id: UUID,
+        user_id: UUID,
+        application_id: UUID,
+        version_id: UUID,
+        expected_edit_sequence: int,
+    ) -> None:
+        """只允许删除从正式版派生的独立草稿，初始草稿需随应用删除。"""
+        from session.service import SessionService
+
+        draft = await self._draft(
+            workspace_id,
+            user_id,
+            application_id,
+            version_id,
+            expected=expected_edit_sequence,
+            lock=True,
+        )
+        if draft.base_version_id is None:
+            raise AgentException.message("初始草稿不能单独删除", status_code=409)
+        if await self.repo.has_child_versions(draft.id):
+            raise AgentException.message("该版本仍有子分支，无法删除", status_code=409)
+        await self.repo.delete_drafts([draft], datetime.now(UTC), deleting_application=False)
+        await SessionService(self.db).delete_application_development_sessions(workspace_id, draft.id)
 
     async def list_sessions(
         self, workspace_id: UUID, user_id: UUID, application_id: UUID
@@ -485,6 +512,17 @@ class ApplicationService:
         if base.version_type != "release":
             raise AgentException.message("请从已发布的正式版本创建草稿", status_code=409)
         ids = await self.repo.binding_ids(version_id)
+        if payload.ontology_release_ids is not None:
+            # 运行定义可能只声明部分本体的能力，派生范围须以源版本的全部绑定为准。
+            bindings = await self.ontology_bindings(workspace_id, ids)
+            ids = payload.ontology_release_ids
+            await validate_definition(
+                self.db,
+                workspace_id,
+                ids,
+                base.definition,
+                expected_ontology_ids={item.ontology_id for item in bindings},
+            )
         version = ApplicationVersionRecord(
             application_id=application_id,
             base_version_id=base.id,

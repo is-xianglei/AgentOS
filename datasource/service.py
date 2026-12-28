@@ -159,6 +159,7 @@ async def update_source(
         record.connection_version += 1
         record.status = "pending"
     await db.flush()
+    await db.refresh(record)
     return _public(record)
 
 

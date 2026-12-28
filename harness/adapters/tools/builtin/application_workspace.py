@@ -301,7 +301,8 @@ class ApplicationDevelopTool(PydanticTool[ApplicationDevelopInput]):
     name = "application_develop"
     description = (
         "选择已有草稿继续开发，或从指定发布版派生独立新草稿并打开开发会话。"
-        "version_number 只用于为派生的新草稿指定版本号。"
+        "仅派生新草稿时可指定 version_number 和 ontology_release_ids，"
+        "只能更换源版本已绑定本体的发布版。"
     )
     input_model = ApplicationDevelopInput
     policy = tool_policy(
@@ -321,13 +322,18 @@ class ApplicationDevelopTool(PydanticTool[ApplicationDevelopInput]):
         version_id = args.application_version_id
         async with db.begin_nested():
             if args.version_type == "release":
-                request = ApplicationDevelopRequest(version_number=args.version_number)
+                request = ApplicationDevelopRequest(
+                    version_number=args.version_number,
+                    ontology_release_ids=args.ontology_release_ids,
+                )
                 draft = await ApplicationService(db).develop(
                     workspace_id, user_id, args.application_id, version_id, request
                 )
                 version_id = draft.id
             elif args.version_number is not None:
                 raise AgentException.message("选择已有草稿时不能指定新版本号")
+            elif args.ontology_release_ids is not None:
+                raise AgentException.message("选择已有草稿时不能更换本体发布版")
             return await _open_development(
                 ctx, workspace_id, user_id, args.application_id, version_id
             )

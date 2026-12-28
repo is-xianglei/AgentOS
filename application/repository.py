@@ -97,10 +97,14 @@ class ApplicationRepository:
         result = await self.db.execute(select(func.clock_timestamp()))
         return result.scalar_one()
 
-    async def cancel_active_builds(
-        self, application_id: UUID, deleted_at: datetime
-    ) -> None:
-        """软删除开发数据，按版本、运行状态、构建的顺序停用预览并取消任务。"""
+    async def has_child_versions(self, version_id: UUID) -> bool:
+        children = select(ApplicationVersionRecord.id).where(
+            ApplicationVersionRecord.base_version_id == version_id,
+            ApplicationVersionRecord.is_deleted.is_(False),
+        )
+        return bool(await self.db.scalar(select(children.exists())))
+
+    async def lock_drafts(self, application_id: UUID) -> list[ApplicationVersionRecord]:
         version_stmt = (
             select(ApplicationVersionRecord)
             .where(
@@ -112,10 +116,23 @@ class ApplicationRepository:
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        versions = list(await self.db.scalars(version_stmt))
-        version_ids = [version.id for version in versions]
+        return list(await self.db.scalars(version_stmt))
 
-        # 用户删除整个应用时一并退役工作区。保留租约，等在途工具结束或失租再卸载。
+    async def delete_drafts(
+        self,
+        versions: list[ApplicationVersionRecord],
+        deleted_at: datetime,
+        *,
+        deleting_application: bool,
+    ) -> None:
+        """调用方已锁定应用和待删草稿，按工作区、运行状态、构建的顺序停用预览。"""
+        if not versions:
+            return
+        version_ids = [version.id for version in versions]
+        error_code = "application_deleted" if deleting_application else "application_version_deleted"
+        reason = "应用已删除" if deleting_application else "开发分支已删除"
+
+        # 退役工作区时保留租约，等在途工具结束或失租再卸载。
         retire = (
             update(ApplicationWorkspaceRecord)
             .where(
@@ -154,8 +171,8 @@ class ApplicationRepository:
             if build.status in {"queued", "running"}:
                 build.status = "failed"
                 build.phase = None
-                build.error_code = "application_deleted"
-                build.error_message = "应用已删除，构建已取消"
+                build.error_code = error_code
+                build.error_message = f"{reason}，构建已取消"
                 build.started_at = build.started_at or deleted_at
                 build.finished_at = deleted_at
                 build.lease_owner = None
@@ -168,11 +185,23 @@ class ApplicationRepository:
             runtime.status = "failed"
             runtime.phase = None
             runtime.candidate_build_id = None
-            runtime.error_code = "application_deleted"
-            runtime.error_message = "应用已删除，预览运行已停用"
+            runtime.error_code = error_code
+            runtime.error_message = f"{reason}，预览运行已停用"
             runtime.is_deleted = True
             runtime.deleted_at = deleted_at
 
+        # 整应用删除保留历史会话及原绑定。单独移除分支时随草稿解除绑定。
+        if not deleting_application:
+            binding = ApplicationVersionOntologyBindingRecord
+            unbind = (
+                update(binding)
+                .where(
+                    binding.application_version_id.in_(version_ids),
+                    binding.is_deleted.is_(False),
+                )
+                .values(is_deleted=True, deleted_at=deleted_at)
+            )
+            await self.db.execute(unbind)
         for version in versions:
             version.is_deleted = True
             version.deleted_at = deleted_at

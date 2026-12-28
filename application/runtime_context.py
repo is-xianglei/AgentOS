@@ -50,7 +50,19 @@ async def create_runtime_session(
     target_version_id, _ = await ApplicationRuntimeService(db).production_target(
         workspace_id, user_id, application_id, version_id
     )
-    service = SessionService(db)
+    return await create_bound_runtime_session(
+        SessionService(db), user_id, workspace_id, application_id, target_version_id
+    )
+
+
+async def create_bound_runtime_session(
+    service: SessionService,
+    user_id: UUID,
+    workspace_id: UUID,
+    application_id: UUID,
+    target_version_id: UUID,
+) -> SessionResponse:
+    """调用方已经通过 production_target 校验正式版本并锁定应用。"""
     metadata = {
         "application_id": str(application_id),
         "application_version_id": str(target_version_id),

@@ -681,10 +681,14 @@ def _fields_from_snapshot(items: Sequence[Mapping[str, Any]]) -> list[dict[str, 
         name = item.get("name")
         if not name:
             continue
+        # 本体快照的 number 允许小数，投影到画布时不能假定为整数。
+        type_hint = item.get("type") or "string"
+        if type_hint == "number":
+            type_hint = "decimal"
         fields.append({
             "name": name,
             "display_name": item.get("display_name") or name,
-            "type_hint": item.get("type") or "string",
+            "type_hint": type_hint,
             "required": bool(item.get("required", False)),
             "enum": list(item.get("allowed_values") or []),
             "notes": item.get("description") or "",

@@ -1,42 +1,135 @@
-# 复用宿主机已有的服务。Docker Desktop 需开启 Host networking。
-# 新建独立开发环境时，按 README 叠加 docker-compose.infra.yml。
-name: agentos
-
-x-backend: &backend
-  image: ${COMPOSE_PROJECT_NAME}-backend:local
-  pull_policy: never
-  env_file: .env
-  environment:
-    AGENTOS_TEST_DATABASE_URL: ""
-  network_mode: host
-  init: true
-  restart: unless-stopped
-  # 消费者关停时最多等待在途任务 25 秒，另留时间关闭运行时和连接池。
-  stop_grace_period: 60s
+# 本地开发环境。首次使用按 README 生成 .env.compose.local。
+# docker compose --env-file .env.compose.local up -d --build
+name: agentos-dev
 
 services:
-  api:
-    <<: *backend
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agentos
+      POSTGRES_USER: agentos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置数据库密码}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agentos", "-d", "agentos"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  nats:
+    image: nats:2.15.3-alpine
+    restart: unless-stopped
+    # 启用 JetStream，消息存到 /data，容器内通过 8222 端口检查健康状态。
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  minio:
+    image: ${MINIO_IMAGE:?请指定包含 mc 的 MinIO 镜像}
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${AGENTOS_MINIO_ACCESS_KEY:?请设置对象存储用户名}
+      MINIO_ROOT_PASSWORD: ${AGENTOS_MINIO_SECRET_KEY:?请设置对象存储密码}
+    volumes:
+      - minio:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  # API 同时运行 Agent、后台消费者和定时调度器。
+  backend:
     build: .
+    image: agentos-dev-backend:local
+    pull_policy: never
     command: ["python", "main.py"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    env_file: .env.compose.local
+    environment:
+      AGENTOS_DATABASE_URL: postgresql+psycopg://agentos:${POSTGRES_PASSWORD}@postgres:5432/agentos
+      AGENTOS_REDIS_URL: redis://redis:6379/0
+      AGENTOS_NATS_URL: nats://nats:4222
+      AGENTOS_MINIO_ENDPOINT: minio:9000
+      AGENTOS_MINIO_ACCESS_KEY: ${AGENTOS_MINIO_ACCESS_KEY}
+      AGENTOS_MINIO_SECRET_KEY: ${AGENTOS_MINIO_SECRET_KEY}
+      AGENTOS_MINIO_SECURE: "false"
+      AGENTOS_JWT_SECRET_KEY: ${AGENTOS_JWT_SECRET_KEY:?请设置 JWT 签名密钥}
+      AGENTOS_TEST_DATABASE_URL: ""
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - sandboxes:/tmp/agentos-sandboxes
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - >-
-          import http.client, sys;
-          conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=3);
-          conn.request('GET', '/docs');
-          sys.exit(conn.getresponse().status != 200)
-      interval: 15s
+        - |
+          import urllib.request
+          urllib.request.urlopen("http://127.0.0.1:8000/docs", timeout=3)
+      interval: 10s
       timeout: 5s
       start_period: 30s
       retries: 5
 
+  # 与 backend 共用镜像，等 backend 初始化数据库后再消费流水线任务。
   pipeline-executor:
-    <<: *backend
+    image: agentos-dev-backend:local
+    pull_policy: never
     command: ["python", "main.py", "pipeline-executor"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    env_file: .env.compose.local
+    environment:
+      AGENTOS_DATABASE_URL: postgresql+psycopg://agentos:${POSTGRES_PASSWORD}@postgres:5432/agentos
+      AGENTOS_REDIS_URL: redis://redis:6379/0
+      AGENTOS_NATS_URL: nats://nats:4222
+      AGENTOS_MINIO_ENDPOINT: minio:9000
+      AGENTOS_MINIO_ACCESS_KEY: ${AGENTOS_MINIO_ACCESS_KEY}
+      AGENTOS_MINIO_SECRET_KEY: ${AGENTOS_MINIO_SECRET_KEY}
+      AGENTOS_MINIO_SECURE: "false"
+      AGENTOS_JWT_SECRET_KEY: ${AGENTOS_JWT_SECRET_KEY:?请设置 JWT 签名密钥}
+      AGENTOS_TEST_DATABASE_URL: ""
     depends_on:
       api:
         condition: service_healthy
+
+volumes:
+  postgres:
+  redis:
+  nats:
+  minio:
+  sandboxes:

@@ -18,9 +18,14 @@ from application.build_logs import (
     validate_build_log_cursor,
 )
 from application.commands import CommandResult, record_result
-from application.context import bind_development_context, create_development_session
+from application.context import (
+    bind_development_context,
+    create_development_session,
+    open_application_window,
+)
 from application.preview_api import router as preview_router
 from application.runtime_api import router as runtime_router
+from application.runtime_service import RuntimeMode
 from application.schemas import (
     ApplicationBuildResponse,
     ApplicationConfirmRequest,
@@ -36,6 +41,7 @@ from application.schemas import (
     ApplicationRuntimeResponse,
     ApplicationSessionGroupResponse,
     ApplicationVersionResponse,
+    ApplicationWindowResponse,
     Page,
     SourceResponse,
     VersionType,
@@ -203,6 +209,26 @@ async def list_application_sessions(
     application_id: UUID,
 ) -> dict[str, object]:
     data = await ApplicationService(db).list_sessions(workspace_id, current_user.id, application_id)
+    return ok(data, request)
+
+
+@router.post(
+    VERSION_PATH + "/window",
+    summary="打开指定版本的独立应用窗口",
+    response_model=ApiResponse[ApplicationWindowResponse],
+)
+async def open_version_window(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    version_id: UUID,
+    mode: RuntimeMode,
+) -> dict[str, object]:
+    data = await open_application_window(
+        db, workspace_id, current_user.id, application_id, version_id, mode
+    )
     return ok(data, request)
 
 
@@ -474,6 +500,26 @@ async def get_version(
         workspace_id, current_user.id, application_id, version_id
     )
     return ok(data, request)
+
+
+@router.delete(
+    VERSION_PATH,
+    summary="删除未发布的应用分支",
+    response_model=ApiResponse[ApplicationDeleteResult],
+)
+async def delete_application_version(
+    request: Request,
+    workspace_id: CurrentWorkspaceId,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    application_id: UUID,
+    version_id: UUID,
+    expected_edit_sequence: Annotated[int, Query(ge=0, description="确认删除时的草稿修订号")],
+) -> dict[str, object]:
+    await ApplicationService(db).delete_version(
+        workspace_id, current_user.id, application_id, version_id, expected_edit_sequence
+    )
+    return ok(ApplicationDeleteResult(deleted=True), request)
 
 
 @router.post(

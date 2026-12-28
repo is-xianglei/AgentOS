@@ -173,24 +173,57 @@ Team 的内部通信统一经过 [Mailbox](docs/team-mailbox-design.md)。
 
 ## Docker Compose
 
-后端有两个常驻进程，使用同一份 Python 3.14 镜像。两种部署方式都使用 8000 端口，任选一种。
+[docker-compose.yml](docker-compose.yml) 一次启动六个服务。PostgreSQL、Redis、NATS JetStream
+和 MinIO 使用各自的数据卷，仅 API 对本机开放 `127.0.0.1:8000`。两个后端进程复用同一份镜像。
 
 | 进程 | 入口 | 职责 |
 |---|---|---|
 | `api` | `python main.py` | HTTP、SSE、Agent 运行、数据集任务、本体、记忆、应用构建、沙箱维护、定时调度和清理 |
 | `pipeline-executor` | `python main.py pipeline-executor` | 消费 `pipeline.task.execute`，执行流水线并入湖。单进程并发由 `AGENTOS_PIPELINE_EXECUTOR_CONCURRENCY` 控制，默认 2 |
 
-### 复用现有服务
+### 首次配置
 
-[docker-compose.yml](docker-compose.yml) 直接读取根目录 `.env`，用宿主机网络保留回环地址，
-包括 Cube 代理。Linux 可直接使用，Docker Desktop 4.34 及以上需在 Settings → Resources →
-Network 开启 Enable host networking。API 监听 `0.0.0.0:8000`，请限制外部访问并确保端口空闲。
+在项目根目录用[配置示例](.env.compose.example)生成独立的 `.env.compose.local`。
+本地直接运行 Python 仍使用原来的 `.env`。Compose 使用独立数据库，不会迁入宿主机数据。
+
+已有 `.env.compose.local` 时请保留原密码和密钥并跳过生成。旧版配置需删除 `COMPOSE_FILE` 行，
+沿用 `agentos-dev` 项目名和原数据卷。已有加密数据必须使用对应的原始密钥。
 
 ```bash
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
+python3 - <<'PY'
+import base64
+import secrets
+from pathlib import Path
+
+config = Path(".env.compose.example").read_text()
+for key in ("POSTGRES_PASSWORD", "AGENTOS_MINIO_SECRET_KEY", "AGENTOS_JWT_SECRET_KEY"):
+    config = config.replace(f"{key}=\n", f"{key}={secrets.token_hex(32)}\n")
+for key in ("AGENTOS_MODEL_ENCRYPTION_KEY", "AGENTOS_DATASOURCE_ENCRYPTION_KEY"):
+    value = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+    config = config.replace(f"{key}=\n", f"{key}={value}\n")
+path = Path(".env.compose.local")
+path.touch(mode=0o600, exist_ok=False)
+path.write_text(config)
+PY
 ```
+
+### 启动和停止
+
+```bash
+docker compose --env-file .env.compose.local up -d --build
+docker compose --env-file .env.compose.local ps
+docker compose --env-file .env.compose.local logs -f api pipeline-executor
+```
+
+访问 `http://127.0.0.1:8000/docs`。停止服务并保留数据卷使用
+`docker compose --env-file .env.compose.local down`。
+
+默认 `host` 沙箱在容器内以后端用户身份执行命令，缺少用户隔离，仅供可信开发使用。
+切换到 Cube 时，配置容器可达的控制面和代理地址，并为每个独立数据库分配唯一的
+`AGENTOS_SANDBOX_DEPLOYMENT_TAG`，避免看护任务误回收其他部署的沙箱。
+如果默认 MinIO 镜像不可用，可将 `MINIO_IMAGE` 改为包含 `mc` 的可用镜像。
+
+### 依赖和可选服务
 
 | 依赖 | 何时需要 |
 |---|---|
@@ -201,40 +234,6 @@ docker compose ps
 | 沙箱驱动 | API 启动时校验。应用开发、构建和独立验收需要外部 CubeSandbox 及[兼容的运行镜像](deploy/cube-template/README.md)。草稿源码使用 [JuiceFS 持久卷和专用 MinIO 桶](docs/application-juicefs.md)。开发实例的初始化助手需要执行 `/usr/bin/mount --bind`，将依赖和构建产物放在沙箱本地盘 |
 | 模型服务 | 所有模型端点和调用策略由工作区管理员在模型管理页面维护 |
 | Neo4j、n8n、SMTP、MCP Server | 分别按需接入图投影、n8n 流水线、邮件邀请和远程工具 |
-
-### 独立开发环境
-
-使用 Compose 2.24.4 及以上版本。[配置示例](.env.compose.example) 通过 `COMPOSE_FILE` 叠加
-[基础服务配置](docker-compose.infra.yml)，在独立网络内启动 PostgreSQL、Redis、NATS JetStream
-和 MinIO。各服务使用独立数据卷，仅发布 API 到 `127.0.0.1:8000`。默认使用本机已有的 MinIO
-镜像摘要，其他机器可将 `MINIO_IMAGE` 改为可用的带 `mc` 的 MinIO 镜像。
-
-首次运行以下命令生成独立配置和三个随机密钥。已有 `.env.compose.local` 时跳过生成步骤。
-
-```bash
-python3 - <<'PY'
-import secrets
-from pathlib import Path
-
-config = Path(".env.compose.example").read_text()
-for key in ("POSTGRES_PASSWORD", "AGENTOS_MINIO_SECRET_KEY", "AGENTOS_JWT_SECRET_KEY"):
-    config = config.replace(f"{key}=\n", f"{key}={secrets.token_hex(32)}\n")
-path = Path(".env.compose.local")
-path.touch(mode=0o600, exist_ok=False)
-path.write_text(config)
-PY
-```
-
-独立环境仅使用 `.env.compose.local`。模型端点由工作区管理员在模型管理页面添加，邮件服务按需配置。
-默认 `host` 驱动在容器内以后端用户身份执行命令，缺少用户隔离，仅供可信开发使用。
-切换到 Cube 时，配置容器可达的控制面和代理地址，并为每个独立数据库分配唯一的
-`AGENTOS_SANDBOX_DEPLOYMENT_TAG`，避免看护任务误回收其他部署的沙箱。
-
-```bash
-docker compose --env-file .env.compose.local config --quiet
-docker compose --env-file .env.compose.local up -d --build
-docker compose --env-file .env.compose.local ps
-```
 
 API 完成初始化、`/docs` 返回 200 后，Compose 才启动执行器。HTTP 健康检查无法确认队列消费状态，
 排查积压时还需检查 JetStream 和两个进程的日志。`python main.py register-application-template`
