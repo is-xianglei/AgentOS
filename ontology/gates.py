@@ -78,6 +78,17 @@ def resolve_mapping_target(
     ) or next((item for item in object_types if item.get("display_name") == entity_class), None)
 
 
+def resolve_link_target(
+    mapping: Mapping[str, Any], links: Mapping[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """读取、增量保存和投影按相同次序匹配关系，避免旧 ID 失效后重复建边。"""
+    bound = links.get(str(mapping.get("link_type_id")))
+    if bound is not None:
+        return bound
+    name = mapping.get("relation_type")
+    return next((link for link in links.values() if link.get("name") == name), None)
+
+
 def mapping_binding_mode(
     mapping: Mapping[str, Any], object_types: Sequence[Mapping[str, Any]]
 ) -> str:
@@ -229,9 +240,11 @@ def structure_issues(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
     for item in data["sentinels"]:
         bindings = [b for b in item.get("bindings") or [] if isinstance(b, Mapping)]
         links = [link for link in item.get("links") or [] if isinstance(link, Mapping)]
+        source_action_id = item.get("source_action_id")
         broken = (
             any(str(b.get("object_type_id")) not in object_ids for b in bindings)
             or any(str(link.get("link_type_id")) not in link_ids for link in links)
+            or (source_action_id is not None and str(source_action_id) not in action_ids)
             or any(str(action_id) not in action_ids for action_id in item.get("action_ids") or [])
         )
         if broken:

@@ -192,6 +192,12 @@ class OntologyExplorationDraftRecord(Base):
         default=dict,
         comment="转换得到的快照元素（object_types / link_types / actions / functions / sentinels）",
     )
+    compilation: Mapped[dict[str, Any]] = mapped_column(
+        MutableDict.as_mutable(json_type()),
+        default=dict,
+        server_default=text("'{}'"),
+        comment="草稿编译计划、修复尝试、来源绑定、错误定位和覆盖统计",
+    )
     id_map: Mapped[dict[str, str]] = mapped_column(
         MutableDict.as_mutable(json_type()),
         default=dict,

@@ -66,6 +66,8 @@ _STRUCTURED_TOOL_NAME = "emit_structured_output"
 # Anthropic 对思考预算的硬下限,低于此值 API 直接报错。
 _MIN_THINKING_BUDGET = 1024
 _DEFAULT_MAX_OUTPUT_TOKENS = 131072
+# SDK 对部分模型的非流式请求只允许 8192 个输出 token。此阈值仅选择传输方式。
+_STRUCTURED_NONSTREAMING_LIMIT = 8192
 
 
 # redacted_thinking 归到 THINKING:它是被加密的思考块,对外协议语义与思考一致,
@@ -752,6 +754,7 @@ class AnthropicClient(ModelClient):
         thinking_kwargs = self._thinking_kwargs(settings.effort, effective_max_tokens)
         thinking = thinking_kwargs["thinking"]
         thinking_on = isinstance(thinking, dict) and thinking["type"] != "disabled"
+        streaming = thinking_on or effective_max_tokens > _STRUCTURED_NONSTREAMING_LIMIT
         # 开启思考时API只允许auto工具选择，不能强制tool或temperature=0。
         request_options: dict[str, Any]
         if thinking_on:
@@ -784,13 +787,13 @@ class AnthropicClient(ModelClient):
             meter = GenerationMeter(
                 settings,
                 self.provider,
-                streaming=thinking_on,
+                streaming=streaming,
                 logical_call_id=logical_id,
                 retry=attempt,
             )
             try:
                 async with meter:
-                    if thinking_on:
+                    if streaming:
                         # 每次尝试逐帧取用量，后续校验或断流均不会丢掉已收到的计数。
                         async with client.messages.stream(**request) as stream:
                             meter.request_id = getattr(stream, "request_id", None)

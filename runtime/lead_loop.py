@@ -54,6 +54,7 @@ from runtime.stream_assembler import TurnEventAssembler
 from runtime.team_collaboration import TeamTurn
 from runtime.tool_execution import default_tool_budget
 from runtime.turn_config import TurnConfiguration
+from session.contexts import get_context_kind
 from session.service import SessionView, TurnContext, TurnView
 
 logger = logging.getLogger(__name__)
@@ -499,6 +500,7 @@ async def run_lead_turn(
     # 技能目录与召回正文按回合复用，计划、业务材料和可用工具按请求组装。
     role = lead_role(session, configuration, skills_catalog=skills_catalog, memory=memory_recall)
     model = configuration.require_model()
+    kind = get_context_kind(configuration.context_kind) if configuration.context_kind else None
     step = AgentStep(
         model,
         assembler,
@@ -506,6 +508,7 @@ async def run_lead_turn(
         report_context_usage=True,
         retry_bus=execution.bus,
         turn_id=turn.id,
+        guard_tool_markup=bool(kind and kind.guard_tool_markup),
     )
     # 一次 Turn 内跨所有 LLM 回合共享工具预算；恢复人工交互时由调用方传入
     # continuation 中持久化的同一实例，避免重建运行时后额度被重置。

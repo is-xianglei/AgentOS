@@ -61,6 +61,7 @@ class PipelineRepository:
         enabled: bool | None,
         offset: int,
         limit: int,
+        summary_only: bool = False,
     ) -> tuple[list[PipelineRecord], int]:
         stmt = select(PipelineRecord).where(PipelineRecord.workspace_id == workspace_id)
         if search:
@@ -79,6 +80,8 @@ class PipelineRepository:
         if enabled is not None:
             stmt = stmt.where(PipelineRecord.enabled.is_(enabled))
         total = int(await self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        if summary_only:
+            stmt = stmt.options(load_only(PipelineRecord.id, PipelineRecord.name, PipelineRecord.status))
         stmt = stmt.order_by(PipelineRecord.created_at.desc(), PipelineRecord.id.desc())
         return list(await self.db.scalars(stmt.offset(offset).limit(limit))), total
 

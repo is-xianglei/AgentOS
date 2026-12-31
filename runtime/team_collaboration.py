@@ -57,7 +57,8 @@ _READ_TOOLS = CONSULTATION_READ_TOOLS | {
     "application_catalog", "application_ontology_releases", "application_describe_draft",
     "application_wait_for_build",
     "application_runtime_get_page_context", "application_runtime_read", "get_canvas_elements",
-    "get_exploration_questions", "get_draft_detail",
+    "get_canvas_diagnostics", "get_exploration_questions", "get_draft_detail",
+    "search_mapping_sources", "get_mapping_context",
 }
 _DEVELOPMENT_WRITES = frozenset({"Write", "Edit", "Bash", "application_save_draft"})
 

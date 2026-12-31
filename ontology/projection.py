@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from ontology.expression import ExpressionError, evaluate
-from ontology.gates import resolve_mapping_target
+from ontology.gates import resolve_link_target, resolve_mapping_target
 from ontology.snapshot import (
     display_name,
     instance_key,
@@ -192,16 +192,7 @@ def _project_links(
     for mapping in data["link_mappings"]:
         if mapping_ids is not None and str(mapping.get("id")) not in mapping_ids:
             continue
-        link_type = link_types.get(str(mapping.get("link_type_id")))
-        if link_type is None:
-            link_type = next(
-                (
-                    item
-                    for item in link_types.values()
-                    if item.get("name") == mapping.get("relation_type")
-                ),
-                None,
-            )
+        link_type = resolve_link_target(mapping, link_types)
         if link_type is None:
             continue
         type_id = str(link_type.get("id"))
@@ -209,6 +200,9 @@ def _project_links(
         target_type = str(link_type.get("target_object_type_id"))
         result.link_type_ids.add(type_id)
         columns = _string_columns(mapping)
+        origins = (mapping.get("field_mapping") or {}).get("__property_dataset_ids__")
+        if not isinstance(origins, Mapping):
+            origins = {}
         src_key_col = str(mapping.get("src_key") or "")
         tgt_key_col = str(mapping.get("tgt_key") or "")
         pairs: list[tuple[str, str, dict[str, Any], str, UUID | None]] = []
@@ -224,9 +218,11 @@ def _project_links(
                     if edge.primary_key
                     else ""
                 )
-                pairs.append(
-                    (str(source_value), str(target_value), row, edge_identity, edge.version_id)
-                )
+                # 端点与对象索引使用相同的布尔值及整数型浮点数表示。
+                source_pk = primary_key_value({src_key_col: source_value})
+                target_pk = primary_key_value({tgt_key_col: target_value})
+                values = {name: row.get(column) for name, column in columns.items()}
+                pairs.append((source_pk, target_pk, values, edge_identity, edge.version_id))
         else:
             src_id = parse_snapshot_uuid(mapping.get("src_dataset_id"))
             tgt_id = parse_snapshot_uuid(mapping.get("tgt_dataset_id"))
@@ -242,18 +238,32 @@ def _project_links(
             for row in tgt.rows:
                 value = row.get(tgt_key_col)
                 if value is not None:
-                    by_key.setdefault(str(value), []).append(row)
+                    join_key = primary_key_value({tgt_key_col: value})
+                    by_key.setdefault(join_key, []).append(row)
             for row in src.rows:
                 value = row.get(src_key_col)
                 if value is None:
                     continue
                 source_pk = primary_key_value({name: row.get(col) for name, col in src_pk.items()})
-                for target_row in by_key.get(str(value), []):
+                join_key = primary_key_value({src_key_col: value})
+                for target_row in by_key.get(join_key, []):
                     target_pk = primary_key_value(
                         {name: target_row.get(col) for name, col in tgt_pk.items()}
                     )
-                    pairs.append((source_pk, target_pk, {**target_row, **row}, "", src.version_id))
-        for source_pk, target_pk, row, edge_identity, version_id in pairs:
+                    # 每个属性单独按来源取值，旧映射未记录来源时仍沿用源列优先。
+                    values = {}
+                    for name, column in columns.items():
+                        origin = origins.get(name)
+                        if origin == str(tgt.id):
+                            values[name] = target_row.get(column)
+                        elif origin == str(src.id):
+                            values[name] = row.get(column)
+                        elif not origin:
+                            values[name] = row.get(column, target_row.get(column))
+                        else:
+                            values[name] = None
+                    pairs.append((source_pk, target_pk, values, "", src.version_id))
+        for source_pk, target_pk, values, edge_identity, version_id in pairs:
             source_key = index.get(source_type, {}).get(source_pk)
             target_key = index.get(target_type, {}).get(target_pk)
             if source_key is None or target_key is None:
@@ -268,7 +278,7 @@ def _project_links(
                     "link_key": key,
                     "source_instance_key": source_key,
                     "target_instance_key": target_key,
-                    "properties": {name: row.get(column) for name, column in columns.items()},
+                    "properties": values,
                     "source_dataset_version_id": version_id,
                 }
             )

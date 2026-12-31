@@ -67,6 +67,54 @@ class DatasetSchema(BaseModel):
     columns: list[DatasetSchemaColumn]
 
 
+class MappingColumn(BaseModel):
+    """仅公开连线所需的列定义，排除样本值。"""
+
+    name: str
+    display_name: str
+    type: str
+    nullable: bool
+    is_primary_key: bool
+
+
+class MappingDatasetSummary(BaseModel):
+    id: UUID
+    name: str
+    kind: str
+    source: str
+    output_key: str | None = None
+    primary_key: list[str]
+    version_id: UUID | None
+    version_no: int
+    review_status: str
+    has_approved_version: bool
+    approved_version_id: UUID | None = None
+    approved_version_no: int | None = None
+
+
+class MappingDataset(MappingDatasetSummary):
+    columns: list[MappingColumn] = Field(description="数据集当前字段契约")
+    approved_columns: list[MappingColumn] | None = Field(
+        default=None, description="试跑需回溯旧版时，该版本的列定义"
+    )
+    approved_primary_key: list[str] | None = None
+
+
+class MappingSource(BaseModel):
+    id: UUID
+    name: str
+    kind: Literal["pipeline", "dataset"]
+    status: str
+    datasets: list[MappingDatasetSummary] = Field(default_factory=list)
+
+
+class MappingSourcePage(BaseModel):
+    items: list[MappingSource]
+    total: int
+    offset: int
+    limit: int
+
+
 class DatasetVersionItem(BaseModel):
     id: UUID
     version_no: int

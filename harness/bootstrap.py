@@ -62,11 +62,13 @@ from harness.domain.tool import ScopedGrant, SubAgentLauncher, ToolCallKey, Wake
 from mcp_server.actions import McpOAuthCatalog, McpServerCatalog, McpServerGatewayRegistry
 from model_service.service import ProviderEndpoint
 from model_usage.actions import record_model_call
+from ontology.exploration.tools import register_exploration_tools
 from permission.actions import PermissionEvaluator, PermissionReads
 from runtime.agent import AgentRuntime
 from runtime.command_watch import SandboxMaintenance
 from runtime.execution import (
     cancel_turn,
+    commit_tool_batch,
     register_wake_launcher,
     wake,
 )
@@ -636,4 +638,5 @@ def _register_context_skills() -> None:
 # 导入即登记进程级工具集：拿得到组装根，就一定能按名查到工具策略（同 database.engine 导入 registry）。
 register_wake_launcher(lambda: default_harness().team_runtime())
 register_platform_tools(platform_tool_set())
+register_exploration_tools(lambda: default_harness().model_resolver(), commit_tool_batch)
 _register_context_skills()

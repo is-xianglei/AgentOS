@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
+from pydantic import ValidationError
+
+from ontology.exploration import canvas as canvas_ops
 from ontology.snapshot import PROPERTY_NAME_PATTERN
 
 _OPERATORS = {
@@ -47,7 +51,7 @@ _LIMIT_QUESTION = re.compile(
     r"阈值|门槛|上限|下限|限额|时限|期限|多久|(?:多少|几)(?:元|万|件|笔|次|单|天|小时|分钟|秒)"
     r"|(?:金额|数量|次数|时长).{0,8}多少"
 )
-_MONEY = re.compile(r"金额|限额|价款|费用|成本|单价|税额|折扣额|元|amount|price|cost")
+_MONEY = re.compile(r"金额|限额|价款|费用|成本|单价|税额|折扣额|元")
 _JOIN = re.compile(
     r"(?P<all>并且|且|同时(?!满足)|&&|(?<![a-z_])and(?![a-z_]))"
     r"|(?P<any>或者|或|\|\||(?<![a-z_])or(?![a-z_]))",
@@ -69,6 +73,7 @@ _BOUNDARY_GAP = "请明确范围两端的数值、单位和比较边界，分别
 _LOGIC_GAP = "请明确条件间的「且」或「或」关系，混用时请按用户确认的分组拆解核对"
 _FIELD_GAP = "名称对应多个字段，请核对所属对象或行为，并用「元素名.字段技术名」标明条件"
 _APPROVAL_GAP = "请核实满足条件时应审批还是免审批，并在同一条规则中写明"
+_UNVERIFIED = "缺少可直接核对的字段证据，请结合业务语义复核决定与画布是否一致"
 
 
 @dataclass(frozen=True)
@@ -143,8 +148,6 @@ def _field_names(
             for alias in (label, name):
                 if names.setdefault(alias, qualified) != qualified:
                     names[alias] = None
-    for label, name in (("金额", "amount"), ("数量", "quantity"), ("成本", "cost")):
-        names.setdefault(label, names.get(name, name))
     return dict(sorted(names.items(), key=lambda pair: -len(pair[0])))
 
 
@@ -223,7 +226,7 @@ def _conditions(
         if not unit:
             if _MONEY.search(subject + prefix):
                 unit = "元"
-            elif not subject:
+            elif subject == default_field or not subject:
                 unit = default_unit
         value = Decimal(match["number"].replace(",", "")) * _SCALE.get(match["scale"], 1)
         if unit in _SECONDS:
@@ -266,7 +269,9 @@ def _threshold_gap(
     if not limit_question and not _BOUND.search(answer):
         has_range = _RANGE.search(answer) and re.search(r"金额|数量|[千万亿元件笔天人]|小时|分钟", answer)
         if not has_range and not any(m["prefix"] or m["suffix"] for m in _MEASURE.finditer(answer)):
-            return None
+            if any(answer == text.strip().rstrip("。") for text in evidence):
+                return None
+            return _UNVERIFIED
     names = _field_names(canvas, item, input_notes=bool(field and "inputs" in item))
     # 单条件或明确的区间可沿用题中的唯一字段，不从多字段问题猜测绑定顺序。
     target = f"{item['name']}.{field}" if field and item else field
@@ -286,7 +291,7 @@ def _threshold_gap(
     if not expected.measures:
         if limit_question and re.fullmatch(r"待定|按情况|视情况而定|同意|是|已?确认|按默认", answer):
             return "请向用户确认具体阈值、单位和比较边界，再更新答案与画布"
-        return None
+        return _UNVERIFIED
     if field and not any(m.subject == target for m in expected.measures):
         return f"请核对已确认条件对应的目标字段「{field}」及其阈值"
     if expected.logic and not all(m.operator for m in expected.measures):
@@ -332,6 +337,66 @@ def _threshold_gap(
     return gap
 
 
+def validate_question_target(target: Mapping[str, Any]) -> None:
+    """全局问题允许省略目标。指定目标时校验结构，允许先提问再补齐尚未存在的业务字段。"""
+    if not target:
+        return
+    if set(target) - {"kind", "id", "name", "field"}:
+        raise ValueError("澄清目标只支持 kind、id、name、field")
+    kind = target.get("kind")
+    if kind not in canvas_ops.CANVAS_KINDS:
+        raise ValueError(f"kind 必须是画布类别 {' / '.join(canvas_ops.CANVAS_KINDS)}")
+    name, target_id = target.get("name"), target.get("id")
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError("name 必须是非空元素技术名")
+    if target_id is not None and not re.fullmatch(r"[1-9]\d*", str(target_id)):
+        raise ValueError("id 必须是正整数")
+    if not (name or target_id):
+        raise ValueError("澄清目标必须指定元素技术名 name 或 ID")
+    field = target.get("field", "")
+    if not isinstance(field, str):
+        # Pydantic 字段校验需抛 ValueError，TypeError 会越过工具参数校验。
+        raise ValueError("field 必须是字段路径")  # noqa: TRY004
+    if not field or field in canvas_ops.element_fields(kind):
+        return
+    if kind in {"objects", "actors", "behaviors"}:
+        collection = "inputs" if kind == "behaviors" else "attributes"
+        name, _, part = field.removeprefix(f"{collection}.").partition(".")
+        if PROPERTY_NAME_PATTERN.fullmatch(name) and part in {"", "notes", "enum"}:
+            return
+    raise ValueError(f"字段路径不在 {kind} 定义中，请核对 field")
+
+
+def _flow_list_matches(
+    kind: str,
+    item: Mapping[str, Any],
+    field: str,
+    answer: list[Any],
+) -> bool:
+    """按完整画布契约补齐答案默认值。未指定的子项 ID 由系统分配，其余字段逐项核对。"""
+    model = canvas_ops.ProcessElement if kind == "processes" else canvas_ops.ScenarioElement
+    payload = {"name": item["name"], field: answer}
+    try:
+        # JSON 中的 true 不能作为序号或子项 ID 1 销账。
+        expected = model.model_validate(payload, strict=True).model_dump(mode="json")
+    except ValidationError:
+        return False
+    if field == "steps":
+        actual_rows = canvas_ops.ordered_steps(item)
+        expected_rows = canvas_ops.ordered_steps(expected)
+    else:
+        actual_rows = item[field]
+        expected_rows = expected[field]
+    if len(actual_rows) != len(expected_rows):
+        return False
+    for actual, confirmed in zip(actual_rows, expected_rows, strict=True):
+        if isinstance(confirmed, dict) and confirmed["id"] is None and isinstance(actual, Mapping):
+            confirmed["id"] = actual.get("id")
+        if actual != confirmed:
+            return False
+    return True
+
+
 def _field_gap(
     canvas: Mapping[str, Any],
     kind: str,
@@ -340,40 +405,69 @@ def _field_gap(
     question: str,
     answer: str,
 ) -> str | None:
-    if kind == "rules" and field == "statement":
-        return _threshold_gap(canvas, item, question, answer, [item.get("statement", "")])
-    if kind == "behaviors" and field in {"trigger", "constraints", "outcome"}:
-        value = item.get(field, "")
-        evidence = value if isinstance(value, list) else [value]
-        return _threshold_gap(canvas, item, question, answer, evidence)
-    if kind not in {"objects", "actors", "behaviors"}:
-        return None
-
     collection = "inputs" if kind == "behaviors" else "attributes"
     attributes = item.get(collection, [])
-    if field == "key_attribute" and kind != "behaviors":
+    if field == "key_attribute" and kind in {"objects", "actors"}:
         key = re.sub(r"^(?:业务)?主键(?:为|是|用|[:：])\s*", "", answer)
         key = re.sub(r"\s*作为(?:业务)?主键$", "", key).strip(" `")
         if key.lower() in {"ok", "yes", "no"}:
-            return None
+            return _UNVERIFIED
         matches = [attr["name"] for attr in attributes if attr["display_name"] == key]
         if not PROPERTY_NAME_PATTERN.fullmatch(key):
             if len(matches) != 1:
-                return None
+                return _UNVERIFIED
             key = matches[0]
         if item.get("key_attribute") != key:
             return f"请将业务主键设为已确认的属性「{key}」"
         return None
 
+    if field in canvas_ops.element_fields(kind):
+        # 没有声明的可选字段不会出现在序列化画布里，不能误当作同名业务属性。
+        value = item.get(field)
+        if kind == "events" and field == "response_actions" and answer == "仅监控":
+            if value != []:
+                return "已确认仅监控，请明确将响应动作设为空列表"
+            return None
+        if isinstance(value, list) and answer.startswith("["):
+            try:
+                expected_list = json.loads(answer)
+            except (ValueError, RecursionError):
+                return _UNVERIFIED
+            if (
+                kind == "processes" and field in {"steps", "branches", "metrics"}
+                or kind == "scenarios" and field in {"branches", "metrics"}
+            ):
+                matches = _flow_list_matches(kind, item, field, expected_list)
+            else:
+                matches = value == expected_list
+            if not matches:
+                return "该列表与已确认的决定不一致，请核对内容与顺序"
+            return None
+        if isinstance(value, bool) and answer.lower() in {"true", "false"}:
+            if value != (answer.lower() == "true"):
+                return "该开关与已确认的决定不一致，请核对"
+            return None
+        if value == [] and kind == "events" and field == "response_actions":
+            return _UNVERIFIED
+        if value is None or value == "" or value == []:
+            return "该字段尚未填写，请核对已确认的决定"
+        evidence = value if isinstance(value, list) else [value]
+        texts = [entry for entry in evidence if isinstance(entry, str)]
+        if not texts:
+            return _UNVERIFIED
+        return _threshold_gap(canvas, item, question, answer, texts)
+
     name, _, part = field.removeprefix(f"{collection}.").partition(".")
     if not PROPERTY_NAME_PATTERN.fullmatch(name) or part not in {"", "notes", "enum"}:
         return None
     attribute: dict[str, Any] = next((attr for attr in attributes if attr["name"] == name), {})
+    if not attribute:
+        return f"未找到目标字段「{name}」，请核对字段技术名"
     if part == "enum" or (not part and re.search(r"枚举|取值|有哪些状态|状态有哪些", question)):
         values = re.sub(r"^(?:枚举值?|取值|状态)(?:为|是|[:：])\s*", "", answer)
         expected = re.split(r"\s*[,，、/|]\s*", values)
         if len(expected) < 2 or not all(re.fullmatch(r"[\w-]+", value) for value in expected):
-            return None
+            return _UNVERIFIED
         if attribute.get("type_hint") != "enum" or set(attribute["enum"]) != set(expected):
             return f"请将字段枚举设为已确认的「{'、'.join(expected)}」"
         return None
@@ -388,13 +482,11 @@ def answered_question_issue(
 ) -> dict[str, Any] | None:
     """只用指定元素和字段作证据，避免用同名字段或其他规则中的相同数值销账。"""
     target = question.get("target")
-    if not isinstance(target, Mapping):
+    if not isinstance(target, Mapping) or not target:
         return None
     kind = str(target.get("kind") or "")
     name = str(target.get("name") or "").strip()
     target_id = str(target.get("id") or "")
-    if kind not in {"objects", "actors", "behaviors", "rules"} or not (name or target_id):
-        return None
     text = str(question.get("question") or "")
     answer = str(question.get("answer") or "").strip().rstrip("。")
     field = str(target.get("field") or "").strip()
@@ -402,21 +494,43 @@ def answered_question_issue(
         field = "statement"
     elif not field and "主键" in text:
         field = "key_attribute"
-    if not field or not answer:
-        return None
-    key, value = ("id", target_id) if target_id else ("name", name)
-    item: dict[str, Any] = next((row for row in canvas[kind] if str(row[key]) == value), {})
-    gap = _field_gap(canvas, kind, item, field, text, answer)
+    code = "exploration_question_answer_unapplied"
+    item: Mapping[str, Any] = {}
+    gap: str | None
+    try:
+        validate_question_target(target)
+    except ValueError as exc:
+        # 历史问题的目标不可修改，报告复核建议，避免无效记录永久阻塞文档。
+        gap = f"请人工复核旧问题的目标。{exc}"
+        code = "exploration_question_target_unverified"
+    else:
+        for row in canvas[kind]:
+            if target_id and str(row["id"]) != target_id:
+                continue
+            if name and row["name"] != name:
+                continue
+            item = row
+            break
+        if not item:
+            gap = "未找到对应元素，请检查目标名称和 ID"
+        elif not field:
+            code = "exploration_question_target_unverified"
+            gap = "未指明字段，请复核该决定是否已落实到画布"
+        elif not answer:
+            gap = "缺少明确答案，请复核"
+        else:
+            gap = _field_gap(canvas, kind, item, field, text, answer)
+            if gap == _UNVERIFIED:
+                code = "exploration_question_target_unverified"
     if not gap:
         return None
     label = item.get("name") or name or f"#{target_id}"
-    problem = "" if item else "未找到目标元素，请核对目标并补齐画布。"
     return {
-        "code": "exploration_question_answer_unapplied",
+        "code": code,
         "kind": "question",
         "id": question.get("id"),
         "name": text[:80],
-        "message": f"{kind}.{label}.{field}：{problem}{gap}",
+        "message": f"{kind}.{label}.{field}：{gap}",
         "field": field,
         "target_id": item.get("id") or target_id or None,
         "target_name": label,

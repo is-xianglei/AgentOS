@@ -45,7 +45,8 @@ FastAPI、Pydantic v2、SQLAlchemy 2、PostgreSQL、Alembic、Anthropic SDK、Op
   物理表只能放在 `lake` schema 下，`lake` schema 本身由空库初始化或迁移创建。
   autogenerate 只比对 `database/migration_history.py` 中列出的业务 schema，
   跳过 `lake`、`public` 和 `runtime.run_event_offsets`。
-- 固定业务表按 README 的数据库 Schema 划分，ORM 在 `__table_args__` 中显式声明
+- 固定业务表按 README 的数据库 Schema 划分，ORM 在
+- `__table_args__` 中显式声明
   `schema`，外键和原生 SQL 使用带 schema 的限定名。
 - 除启动阶段的空库初始化和上述物理表外，不得在运行时执行 DDL。
 

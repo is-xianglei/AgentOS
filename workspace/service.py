@@ -421,6 +421,7 @@ class WorkspaceService(MembershipService):
         industry: str | None = None,
         company_size: str | None = None,
         billing_email: str | None = None,
+        description: str | None = None,
     ) -> WorkspaceRecord:
         """创建工作区，并在同一事务中把创建者登记为 Admin。
 
@@ -436,6 +437,7 @@ class WorkspaceService(MembershipService):
             industry=industry,
             company_size=company_size,
             billing_email=billing_email,
+            settings={"description": description} if description else {},
         )
 
     async def create_personal_workspace(
@@ -929,6 +931,7 @@ async def create_workspace(
             name=payload.name,
             slug=payload.slug,
             display_name=payload.display_name,
+            description=payload.description,
             workspace_type=payload.workspace_type,
             logo_url=payload.logo_url,
             industry=payload.industry,

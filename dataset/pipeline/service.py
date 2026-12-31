@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from authorization.catalog import Permission
+from authorization.service import AuthorizationService
 from core.errors import AgentException
 from dataset.models import (
     DatasetWriteLockRecord,
@@ -39,6 +41,7 @@ from dataset.pipeline.schemas import (
 )
 from dataset.repository import DatasetRepository
 from dataset.rows import parse_primary_key
+from dataset.schemas import MappingSource
 from dataset.service import DatasetService, dataset_error, utc_now
 from dataset.tasks.service import (
     archive_blocked_message,
@@ -151,6 +154,21 @@ class PipelineService:
         )
 
     # -------------------------------------------------------------- 列表
+
+    async def mapping_sources(
+        self, workspace_id: UUID, user_id: UUID, *, search: str, offset: int, limit: int
+    ) -> tuple[list[MappingSource], int]:
+        """读取可选流水线身份，不向对话提供脚本、连接参数或运行日志。"""
+        await AuthorizationService(self.db).require(workspace_id, user_id, Permission.PIPELINE_READ)
+        records, total = await self.repo.page(
+            workspace_id, search=search, engine="", status="", enabled=None, offset=offset,
+            limit=limit, summary_only=True,
+        )
+        items = [
+            MappingSource(id=item.id, name=item.name, kind="pipeline", status=item.status)
+            for item in records
+        ]
+        return items, total
 
     async def page(
         self,

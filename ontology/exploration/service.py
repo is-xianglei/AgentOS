@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, TypeIs
 from uuid import UUID
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from authorization.catalog import Permission
 from authorization.service import AuthorizationService
 from core.errors import AgentException
+from harness.app.ports import ModelResolver
 from harness.domain.prompts.exploration import (
     EXPLORATION_LIMITS,
     render_exploration,
@@ -27,7 +29,15 @@ from ontology import snapshot as snap
 from ontology.errors import ontology_error
 from ontology.exploration import EXPLORATION_KIND, EXPLORATION_TOOLS, TARGET_KIND, converter
 from ontology.exploration import canvas as canvas_ops
+from ontology.exploration import diagrams
 from ontology.exploration import gates as gate_ops
+from ontology.exploration.answer_gates import validate_question_target
+from ontology.exploration.draft_dependencies import (
+    dependency_ids,
+    missing_calculations,
+    missing_dependencies,
+)
+from ontology.exploration.draft_generation import generate_candidate
 from ontology.exploration.models import (
     QUESTION_KINDS,
     OntologyExplorationDocumentRecord,
@@ -38,6 +48,8 @@ from ontology.exploration.models import (
 from ontology.exploration.schemas import (
     CanvasResponse,
     ContextItem,
+    DiagramKind,
+    DiagramResponse,
     ExplorationDocumentItem,
     ExplorationDocumentSummary,
     ExplorationDraftItem,
@@ -50,11 +62,13 @@ from ontology.exploration.schemas import (
 )
 from ontology.gates import structure_issues
 from ontology.models import OntologyVersionRecord
+from ontology.portable_structure import validate_structure
+from ontology.sentinels import action_rule_error
 from ontology.service import OntologyService, iso
 from ontology.snapshot import canonical_json, sha256_text
 from session.contexts import CollaborationSource, ContextKind, active_context, register_context_kind
 from session.models import SessionContextRecord, SessionRecord
-from session.service import SessionContextView, SessionService
+from session.service import ModelOptionsView, SessionContextView, SessionService
 
 
 def _state(context: SessionContextRecord | SessionContextView) -> ExplorationState:
@@ -139,6 +153,7 @@ async def _sync_question_counts(db: AsyncSession, context: SessionContextRecord)
 async def _questions(db: AsyncSession, context_id: UUID) -> list[OntologyExplorationQuestionRecord]:
     stmt = (
         select(OntologyExplorationQuestionRecord)
+        .execution_options(populate_existing=True)
         .where(
             OntologyExplorationQuestionRecord.context_id == context_id,
             OntologyExplorationQuestionRecord.is_deleted.is_(False),
@@ -362,6 +377,24 @@ async def canvas_response(
     )
 
 
+async def diagram_response(
+    db: AsyncSession,
+    workspace_id: UUID,
+    user_id: UUID,
+    ontology_id: UUID,
+    session_id: UUID,
+    kind: DiagramKind,
+    name: str | None = None,
+) -> DiagramResponse:
+    """按会话读取权限生成图示，图与版本号取自同一份画布。"""
+    context = await _document_context(db, workspace_id, user_id, ontology_id, session_id)
+    canvas = _state(context).canvas
+    return DiagramResponse(
+        mermaid=diagrams.render(canvas, kind, name),
+        canvas_version=int(canvas.get("revision") or 0),
+    )
+
+
 async def activate_context(
     db: AsyncSession,
     workspace_id: UUID,
@@ -465,6 +498,10 @@ async def raise_questions(
                 "validation_failed", f"问题级别必须是 {' / '.join(QUESTION_KINDS)}"
             )
         target = dict(item.get("target") or {})
+        try:
+            validate_question_target(target)
+        except ValueError as exc:
+            raise ontology_error("validation_failed", str(exc)) from exc
         options = [str(option) for option in item.get("options") or []]
         suggestion = str(item.get("suggestion") or "")
         fingerprint = snap.sha256_text(
@@ -603,8 +640,9 @@ def _render_document(
     *,
     title: str,
     forced: bool,
+    generated_at: datetime | None = None,
 ) -> str:
-    """确定性渲染：同一份画布与账本永远得到同一份 Markdown，不调用模型。"""
+    """从画布和账本确定性渲染。生成时间由保存文档的调用方传入，便于回放。"""
     data = canvas_ops.normalize_canvas(canvas)
     objects = data["objects"]
     actors = data["actors"]
@@ -614,14 +652,58 @@ def _render_document(
     scenarios = data["scenarios"]
     processes = data["processes"]
 
+    def reference_label(item: Mapping[str, Any]) -> str:
+        # 步骤、规则和响应动作按技术名引用，审阅时需要能追溯到对应定义。
+        label = _display(item)
+        name = item.get("name")
+        if name and name != label:
+            return f"{label}（{name}）"
+        return label
+
+    def flow_details(path: Mapping[str, Any]) -> list[str]:
+        """流程和场景使用相同的分支与度量格式，旧场景保留原始文本。"""
+        details: list[str] = []
+        if path.get("branches"):
+            details += ["", "分支："]
+            for branch in path["branches"]:
+                if isinstance(branch, str):
+                    details.append(f"- {branch}")
+                    continue
+                kind = branch.get("kind")
+                kind_label = {"normal": "正常", "exception": "异常"}.get(kind, kind)
+                condition = branch.get("condition") or "条件待明确"
+                if kind_label:
+                    condition = f"{kind_label}，{condition}"
+                source = _cell(branch.get("from_step"))
+                target = branch.get("to_step")
+                destination = "流程结束" if target is None else _cell(target)
+                details.append(f"- {source} → {destination}（{condition}）")
+        if path.get("metrics"):
+            details += ["", "度量："]
+            for metric in path["metrics"]:
+                if isinstance(metric, str):
+                    details.append(f"- {metric}")
+                    continue
+                details.append(f"- **{reference_label(metric)}**：{_cell(metric.get('formula'))}")
+                if metric["source_objects"]:
+                    details.append(f"  - 来源对象：{'、'.join(metric['source_objects'])}")
+                if metric.get("target"):
+                    details.append(f"  - 目标值：{metric['target']}")
+                if metric.get("description"):
+                    details.append(f"  - 说明：{metric['description']}")
+        if path.get("expected_outcome"):
+            details += ["", f"- 预期结果：{path['expected_outcome']}"]
+        return details
+
     lines: list[str] = [
         f"# {title}",
         "",
         f"- 本体：{state.ontology_name}",
         f"- 版本：{state.version_number}",
         f"- 画布：v{data['revision']}",
-        f"- 生成时间：{iso(datetime.now(UTC))}",
     ]
+    if generated_at is not None:
+        lines.append(f"- 生成时间：{iso(generated_at)}")
     if forced:
         lines.append("- **强制生成**：质量门未全部通过，内容含兜底项，请逐条复核。")
     else:
@@ -656,7 +738,9 @@ def _render_document(
         if relations:
             lines += ["", "关系："]
             for relation in relations:
-                label = relation.get("display_name") or relation.get("name") or relation.get("target")
+                label = reference_label(relation) or relation.get("target")
+                if relation.get("inverse_of"):
+                    label += f"（反向引用 {relation['inverse_of']}）"
                 lines.append(
                     f"- {label} → {relation.get('target')}（{relation.get('cardinality') or '未定基数'}）"
                 )
@@ -667,15 +751,25 @@ def _render_document(
     for actor in actors:
         duties = "、".join(str(item) for item in actor.get("responsibilities") or [])
         suffix = f"：{duties}" if duties else ""
-        lines.append(f"- **{_display(actor)}**（{actor.get('kind')}）{suffix}")
+        lines.append(f"- **{reference_label(actor)}**（{actor.get('kind')}）{suffix}")
+        if actor.get("description"):
+            lines.append(f"  - 说明：{actor['description']}")
+        if actor.get("key_attribute"):
+            lines.append(f"  - 业务主键：`{actor['key_attribute']}`")
+        if actor.get("object_ref"):
+            lines.append(f"  - 关联对象 `{actor['object_ref']}`")
         if actor["attributes"]:
             lines.extend(_field_table(actor["attributes"]))
 
     lines += ["", "## 4. 业务行为", ""]
     if not behaviors:
         lines.append("（未定义业务行为）")
+    object_names = {obj["name"] for obj in objects}
+    approvals = {
+        rule["applies_to"].strip() for rule in rules if rule["kind"] == "approval"
+    }
     for behavior in behaviors:
-        lines.append(f"- **{_display(behavior)}**")
+        lines.append(f"- **{reference_label(behavior)}**")
         if behavior.get("description"):
             lines.append(f"  - 说明：{behavior['description']}")
         lines.append(f"  - 主体：{behavior.get('actor') or '—'}；对象：{behavior.get('object') or '—'}")
@@ -687,10 +781,14 @@ def _render_document(
             lines.append(
                 f"  - 状态迁移：{behavior.get('from_state') or '—'} → {behavior.get('to_state') or '—'}"
             )
+        if behavior.get("state_property"):
+            lines.append(f"  - 状态属性 `{behavior['state_property']}`")
         if behavior.get("constraints"):
             lines.append(f"  - 约束：{'、'.join(str(item) for item in behavior['constraints'])}")
         if behavior.get("needs_approval"):
             lines.append("  - 需要审批")
+        elif behavior["name"] in approvals and behavior["name"] not in object_names:
+            lines.append("  - 按规则需要审批")
         if behavior["inputs"]:
             lines.append("  - 输入")
             lines.extend(_field_table(behavior["inputs"]))
@@ -700,7 +798,16 @@ def _render_document(
         lines.append("（未定义业务规则）")
     for rule in rules:
         applies = f"；作用于 {rule['applies_to']}" if rule.get("applies_to") else ""
-        lines.append(f"- **{_display(rule)}**（{rule.get('kind')}）：{_cell(rule.get('statement'))}{applies}")
+        statement = _cell(rule.get("statement"))
+        lines.append(f"- **{reference_label(rule)}**（{rule.get('kind')}）：{statement}{applies}")
+        if rule.get("description") and rule["description"] != rule.get("statement"):
+            lines.append(f"  - 说明：{rule['description']}")
+        for key, label in (
+            ("computed_property", "计算结果属性"), ("expression", "确认表达式"),
+            ("event_ref", "关联事件"),
+        ):
+            if rule.get(key):
+                lines.append(f"  - {label} `{_cell(rule[key])}`")
         if rule.get("error_message"):
             lines.append(f"  - 错误提示：{rule['error_message']}")
 
@@ -708,9 +815,14 @@ def _render_document(
     if not events:
         lines.append("（未定义业务事件）")
     for event in events:
-        lines.append(f"- **{_display(event)}**：来源 {event.get('source') or '—'}")
+        lines.append(f"- **{reference_label(event)}**：来源 {event.get('source') or '—'}")
+        if event.get("description"):
+            lines.append(f"  - 说明：{event['description']}")
         if event.get("payload"):
             lines.append(f"  - 载荷：{'、'.join(str(item) for item in event['payload'])}")
+        if event.get("response_actions") is not None:
+            actions = "、".join(event["response_actions"]) or "仅监控"
+            lines.append(f"  - 响应动作 {actions}")
         if event.get("consequences"):
             lines.append(f"  - 后续：{'、'.join(str(item) for item in event['consequences'])}")
 
@@ -718,48 +830,55 @@ def _render_document(
     if not processes:
         lines.append("（未定义业务流程）")
     for process in processes:
-        lines += ["", f"### {_display(process)}", ""]
-        steps = process.get("steps") or []
+        lines += ["", f"### {reference_label(process)}", ""]
+        if process.get("description"):
+            lines += [process["description"], ""]
+        if process.get("goal"):
+            lines.append(f"- 目标：{process['goal']}")
+        if process.get("trigger"):
+            lines.append(f"- 触发：{process['trigger']}")
+        if process.get("objects"):
+            lines.append(f"- 涉及对象：{'、'.join(process['objects'])}")
+        steps = canvas_ops.ordered_steps(process)
+        lines.append("")
         if steps:
-            lines.append("| 序号 | 步骤 | 主体 | 行为 | 输入 | 输出 |")
-            lines.append("| --- | --- | --- | --- | --- | --- |")
+            lines.append("| 序号 | 步骤 | 主体 | 行为 | 输入 | 输出 | 说明 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
             for step in steps:
-                lines.append(
-                    f"| {_cell(step.get('seq'))} | {_cell(step.get('name'))} "
-                    f"| {_cell(step.get('actor'))} | {_cell(step.get('behavior'))} "
-                    f"| {_cell('、'.join(str(item) for item in step.get('inputs') or []))} "
-                    f"| {_cell('、'.join(str(item) for item in step.get('outputs') or []))} |"
+                cells = (
+                    step["seq"], step["name"], step["actor"], step["behavior"],
+                    "、".join(step["inputs"]), "、".join(step["outputs"]), step.get("description"),
                 )
+                lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
         else:
             lines.append("（未定义流程步骤）")
-        branches = process.get("branches") or []
-        if branches:
-            lines += ["", "分支："]
-            for branch in branches:
-                lines.append(
-                    f"- {branch.get('from_step')} → {branch.get('to_step')}"
-                    f"（{branch.get('condition') or branch.get('kind') or '无条件'}）"
-                )
-        metrics = process.get("metrics") or []
-        if metrics:
-            lines += ["", "度量："]
-            for metric in metrics:
-                lines.append(f"- **{_display(metric)}**：{_cell(metric.get('formula'))}")
+        lines.extend(flow_details(process))
 
     lines += ["", "## 8. 场景与验收", ""]
     if not scenarios:
         lines.append("（未定义业务场景）")
+    processes_by_name = {process["name"]: process for process in processes}
     for scenario in scenarios:
-        lines += ["", f"### {_display(scenario)}", ""]
+        lines += ["", f"### {reference_label(scenario)}", ""]
+        if scenario.get("description"):
+            lines.append(f"- 说明：{scenario['description']}")
         lines.append(f"- 目标：{scenario.get('goal') or '—'}")
+        reference = scenario["process_ref"].strip()
+        if reference:
+            lines.append(f"- 所属流程：{reference}")
+        for key, label in (("actors", "主体"), ("objects", "对象"), ("behaviors", "行为")):
+            if scenario.get(key):
+                lines.append(f"- {label}：{'、'.join(scenario[key])}")
+        parent = processes_by_name.get(reference)
         if scenario.get("steps"):
             lines.append("- 步骤：")
             for index, step in enumerate(scenario["steps"], start=1):
                 lines.append(f"  {index}. {step}")
-        if scenario.get("branches"):
-            lines.append(f"- 分支：{'、'.join(str(item) for item in scenario['branches'])}")
-        if scenario.get("expected_outcome"):
-            lines.append(f"- 预期结果：{scenario['expected_outcome']}")
+        elif parent and parent["steps"] and not scenario["branches"]:
+            lines.append("- 沿用所属流程的步骤和分支。")
+            if not scenario.get("expected_outcome") and parent.get("expected_outcome"):
+                lines.append(f"- 预期结果（沿用流程）：{parent['expected_outcome']}")
+        lines.extend(flow_details(scenario))
 
     lines += ["", "## 9. 澄清记录", ""]
     if not questions:
@@ -902,6 +1021,7 @@ async def generate_document(
             readiness,
             title=document_title,
             forced=not readiness["ready"],
+            generated_at=datetime.now(UTC),
         ),
         canvas_fingerprint=canvas_ops.canvas_fingerprint(canvas),
         status="current",
@@ -1046,7 +1166,12 @@ def _draft_summary(
 def _draft_item(
     record: OntologyExplorationDraftRecord, stale: bool
 ) -> ExplorationDraftItem:
+    report = record.compilation or {}
     return ExplorationDraftItem(
+        coverage=report.get("coverage", {}),
+        diagnostics=report.get("diagnostics", []),
+        model_notes=report.get("model_notes", []),
+        reused_items=report.get("reused", []),
         **_draft_summary(record, stale).model_dump(),
         snapshot=snap.normalize_snapshot(record.snapshot),
         created_items=[dict(item) for item in record.created_items or []],
@@ -1066,13 +1191,16 @@ async def _require_current_document(
     db: AsyncSession, context_id: UUID, document_id: UUID | None
 ) -> OntologyExplorationDocumentRecord:
     if document_id is not None:
-        record = (await db.scalars(
-            select(OntologyExplorationDocumentRecord).where(
+        stmt = (
+            select(OntologyExplorationDocumentRecord)
+            .where(
                 OntologyExplorationDocumentRecord.id == document_id,
                 OntologyExplorationDocumentRecord.context_id == context_id,
                 OntologyExplorationDocumentRecord.is_deleted.is_(False),
             )
-        )).first()
+            .execution_options(populate_existing=True)
+        )
+        record = (await db.scalars(stmt)).first()
         if record is None:
             raise ontology_error(
                 "exploration_document_not_found", details={"document_id": document_id}
@@ -1096,18 +1224,10 @@ async def _require_current_document(
     return record
 
 
-async def generate_draft(
-    db: AsyncSession,
-    context: SessionContextRecord,
-    user_id: UUID,
-    document_id: UUID | None = None,
-    *,
-    workspace_id: UUID,
-) -> ExplorationDraftItem:
-    """把画布转换为草稿留档；旧 pending 一律转 discarded。"""
-    await db.refresh(context, with_for_update={"key_share": True})
-    state = _state(context)
-    canvas = canvas_ops.normalize_canvas(state.canvas)
+async def _draft_inputs(
+    db: AsyncSession, context: SessionContextRecord, document_id: UUID | None,
+) -> tuple[dict[str, Any], OntologyExplorationDocumentRecord]:
+    canvas = canvas_ops.normalize_canvas(_state(context).canvas)
     doc = await _require_current_document(db, context.id, document_id)
     records = await _questions(db, context.id)
     readiness = gate_ops.evaluate_gates(canvas, _gate_question_rows(records))
@@ -1121,33 +1241,108 @@ async def generate_draft(
             },
         )
     fingerprint = canvas_ops.canvas_fingerprint(canvas)
-    if doc.canvas_fingerprint != fingerprint:
+    if doc.status != "current" or doc.canvas_fingerprint != fingerprint:
         raise ontology_error(
             "exploration_draft_document_stale",
             "需求文档已过期，请重新生成文档后再转草稿",
             {"document_id": doc.id},
         )
-    target = await _resolve_target(db, context, user_id, workspace_id)
-    # 取上一份 pending 的 id_map 保持 UUID 稳定
-    prev = (await db.scalars(
+    return canvas, doc
+
+
+async def _latest_draft(
+    db: AsyncSession, context_id: UUID,
+) -> OntologyExplorationDraftRecord | None:
+    stmt = (
         select(OntologyExplorationDraftRecord)
         .where(
-            OntologyExplorationDraftRecord.context_id == context.id,
+            OntologyExplorationDraftRecord.context_id == context_id,
             OntologyExplorationDraftRecord.is_deleted.is_(False),
         )
         .order_by(desc(OntologyExplorationDraftRecord.version))
-    )).first()
-    used_ids = dict(prev.id_map or {}) if prev is not None else {}
-    conv_result = converter.convert(
-        canvas,
-        used_ids=used_ids,
-        document_id=doc.id,
-        session_id=context.session_id,
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    return (await db.scalars(stmt)).first()
+
+
+async def generate_draft(
+    db: AsyncSession,
+    context: SessionContextRecord,
+    user_id: UUID,
+    document_id: UUID | None = None,
+    *,
+    workspace_id: UUID,
+    models: ModelResolver,
+    before_inference: Callable[[], Awaitable[None]],
+    turn_id: UUID | None = None,
+    model_options: dict[str, Any] | None = None,
+) -> ExplorationDraftItem:
+    """推理前释放事务，回写时锁定画布并复核本轮生成依据及权限。"""
+    await db.refresh(context)
+    state = _state(context)
+    canvas, doc = await _draft_inputs(db, context, document_id)
+    context_id, session_id = context.id, context.session_id
+    doc_id, markdown = doc.id, doc.markdown
+    fingerprint = doc.canvas_fingerprint
+    doc_fingerprint = sha256_text(canonical_json(markdown))
+    target = await _resolve_target(db, context, user_id, workspace_id)
+    target_stamp = (target.id, target.revision, target.snapshot_hash)
+    prev = await _latest_draft(db, context_id)
+    previous_stamp = (prev.id, prev.status) if prev else None
+    used_ids = dict(prev.id_map or {}) if prev else {}
+    previous_plan = None
+    if (
+        prev and prev.status == "pending" and prev.document_id == doc_id
+        and prev.canvas_fingerprint == fingerprint and prev.document_fingerprint == doc_fingerprint
+        and prev.compilation.get("diagnostics")
+    ):
+        # 仅在同一份已确认需求下复用编译依据，不能跨文档继承旧阈值或响应。
+        selected = prev.compilation["selected"]
+        previous_plan = prev.compilation["attempts"][selected]["plan"]
+    # 工具沿用本轮已保存的会话选项。面板可附带尚未发言的选择，只对本次生成生效。
+    sessions = SessionService(db)
+    session = await sessions.runtime_model_options(session_id)
+    options = ModelOptionsView.of(session)
+    if model_options:
+        values = await sessions.model_option_values(session, user_id, workspace_id, model_options)
+        options = replace(
+            options,
+            model_provider_id=values.model_provider_id,
+            thinking_effort=values.thinking_effort,
+        )
+    resolved = await models.for_session(db, options, "agent")
+    await before_inference()
+    conv_result = await generate_candidate(
+        resolved, canvas, markdown, doc_id, session_id, used_ids,
+        turn_id=turn_id, previous_plan=previous_plan,
     )
     candidate = conv_result["snapshot"]
-    errors = snap.validate_snapshot(candidate) + structure_issues(candidate)
+    errors = validate_structure(candidate)
     if errors:
         raise ontology_error("validation_failed", "生成的本体草稿存在结构问题", {"errors": errors})
+
+    # 工作区与会话权限、当前画布、文档或草稿都可能在模型推理期间变化。
+    await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_WRITE)
+    context = await _writable_exploration_context(
+        db, workspace_id, user_id, state.ontology_id, session_id,
+    )
+    await db.refresh(context, with_for_update={"key_share": True})
+    if context.id != context_id or context.status != "active" or context.is_deleted:
+        raise ontology_error("exploration_context_not_found")
+    _, doc = await _draft_inputs(db, context, doc_id)
+    if (
+        doc.canvas_fingerprint != fingerprint
+        or sha256_text(canonical_json(doc.markdown)) != doc_fingerprint
+    ):
+        raise ontology_error("exploration_draft_document_stale")
+    latest = await _latest_draft(db, context_id)
+    latest_stamp = (latest.id, latest.status) if latest else None
+    if previous_stamp != latest_stamp:
+        raise ontology_error("conflict", "推理期间草稿已被生成或应用，请核对最新草稿")
+    target = await _resolve_target(db, context, user_id, workspace_id, for_update=True)
+    if target_stamp != (target.id, target.revision, target.snapshot_hash):
+        raise ontology_error("conflict", "目标版本已变化，请重新生成草稿")
     _, conflicts = converter.merge_into(target.snapshot, candidate)
     # 旧 pending → discarded
     await db.execute(
@@ -1166,7 +1361,6 @@ async def generate_draft(
         )
         or 0
     ) + 1
-    doc_fingerprint = sha256_text(canonical_json(doc.markdown))
     record = OntologyExplorationDraftRecord(
         context_id=context.id,
         version=version,
@@ -1174,6 +1368,7 @@ async def generate_draft(
         canvas_fingerprint=fingerprint,
         document_fingerprint=doc_fingerprint,
         snapshot=candidate,
+        compilation=conv_result["compilation"],
         id_map=conv_result["id_map"],
         created_items=conv_result["created"],
         skipped_items=conv_result["skipped"],
@@ -1221,6 +1416,57 @@ async def draft_detail(
         )
     state = _state(context)
     return _draft_item(record, _draft_stale(record, state.canvas))
+
+
+def _draft_selection(
+    record: OntologyExplorationDraftRecord,
+    canvas: Mapping[str, Any],
+    selected_ids: list[str] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """按实际选择检查完整性，显式列出全部 ID 与默认全选的约束一致。"""
+    snapshot = snap.normalize_snapshot(record.snapshot)
+    elements = {item["id"]: item for _, item in snap.iter_elements(snapshot)}
+    selected = set(selected_ids or elements)
+    unknown = selected.difference(elements)
+    if unknown:
+        raise ontology_error("validation_failed", "选择了草稿中不存在的元素", {
+            "ids": sorted(unknown),
+        })
+    coverage = record.compilation.get("coverage", {})
+    if selected == elements.keys() and coverage.get("compile_ready") is False:
+        raise ontology_error(
+            "validation_failed", "草稿尚有未落实的执行配置，请先核对编译报告或指定完整元素",
+            {"coverage": coverage},
+        )
+
+    # 计算失败时对象仍可用于预览，但不能把缺失公式的属性当成普通字段写入版本。
+    errors = missing_calculations(canvas, snapshot)
+    if errors:
+        reachable = set(selected)
+        pending = list(selected)
+        while pending:
+            for dependency in dependency_ids(elements[pending.pop()]):
+                if dependency in elements and dependency not in reachable:
+                    reachable.add(dependency)
+                    pending.append(dependency)
+        relevant = [error for error in errors if error["id"] in reachable]
+        if relevant:
+            raise ontology_error(
+                "validation_failed", "所选元素依赖未完成的计算属性", {"errors": relevant},
+            )
+    for collection, items in snapshot.items():
+        snapshot[collection] = [item for item in items if item["id"] in selected]
+    failed_actions = []
+    for action in snapshot["actions"]:
+        problem = action_rule_error(action)
+        if problem:
+            failed_actions.append({"id": action["id"], "message": problem})
+    if failed_actions:
+        raise ontology_error(
+            "validation_failed", "所选动作缺少有效执行规则，请修复或只选取完整元素",
+            {"errors": failed_actions},
+        )
+    return snapshot
 
 
 async def apply_draft(
@@ -1292,17 +1538,7 @@ async def apply_draft(
     # 工具前置校验可能已加载目标对象，合并必须使用加锁后的版本内容。
     await db.refresh(version)
     _require_editable(version)
-    snapshot_to_apply = snap.normalize_snapshot(record.snapshot)
-    if selected_ids:
-        ids_set = set(selected_ids)
-        available = {item["id"] for items in snapshot_to_apply.values() for item in items}
-        unknown = ids_set - available
-        if unknown:
-            raise ontology_error("validation_failed", "选择了草稿中不存在的元素", {
-                "ids": sorted(unknown),
-            })
-        for collection, items in snapshot_to_apply.items():
-            snapshot_to_apply[collection] = [item for item in items if item["id"] in ids_set]
+    snapshot_to_apply = _draft_selection(record, canvas, selected_ids)
     ws = WorkspaceService(db)
     merged, conflicts = converter.merge_into(version.snapshot or {}, snapshot_to_apply)
     if conflicts:
@@ -1310,7 +1546,9 @@ async def apply_draft(
     applied_ids = {
         item["id"] for items in snapshot_to_apply.values() for item in items
     }
-    errors = [issue for issue in structure_issues(merged) if issue["id"] in applied_ids]
+    errors = missing_dependencies(merged, applied_ids)
+    if not errors:
+        errors = [issue for issue in structure_issues(merged) if issue["id"] in applied_ids]
     if errors:
         raise ontology_error(
             "validation_failed", "所选草稿元素的引用不完整", {"errors": errors}
@@ -1346,11 +1584,19 @@ async def generate_session_draft(
     ontology_id: UUID,
     session_id: UUID,
     document_id: UUID | None = None,
+    *,
+    models: ModelResolver,
+    before_inference: Callable[[], Awaitable[None]],
+    model_options: dict[str, Any] | None = None,
 ) -> ExplorationDraftItem:
+    await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_WRITE)
     context = await _writable_exploration_context(
         db, workspace_id, user_id, ontology_id, session_id
     )
-    return await generate_draft(db, context, user_id, document_id, workspace_id=workspace_id)
+    return await generate_draft(
+        db, context, user_id, document_id, workspace_id=workspace_id,
+        models=models, before_inference=before_inference, model_options=model_options,
+    )
 
 
 async def session_drafts(
@@ -1394,36 +1640,53 @@ async def apply_session_draft(
 # ------------------------------------------------------------------ 上下文类型注册
 
 
+async def _bound_version(
+    db: AsyncSession,
+    context: SessionContextRecord | SessionContextView,
+    workspace_id: UUID,
+    *,
+    for_update: bool = False,
+) -> OntologyVersionRecord:
+    state = _state(context)
+    service = OntologyService(db)
+    ontology = await service.get_ontology(workspace_id, state.ontology_id, for_update=for_update)
+    version = await service.get_version(
+        ontology, context.target_id or state.version_id, for_update=for_update,
+    )
+    if for_update:
+        await db.refresh(version)
+    return version
+
+
 async def _resolve_target(
     db: AsyncSession,
     context: SessionContextRecord | SessionContextView,
     _user_id: UUID,
     workspace_id: UUID,
+    *,
+    for_update: bool = False,
 ) -> OntologyVersionRecord:
-    state = _state(context)
-    service = OntologyService(db)
-    ontology = await service.get_ontology(workspace_id, state.ontology_id)
-    version = await service.get_version(ontology, context.target_id or state.version_id)
+    version = await _bound_version(db, context, workspace_id, for_update=for_update)
     _require_editable(version)
     return version
 
 
-async def _authorized_canvas(
+async def _authorized_target(
     db: AsyncSession,
     context: SessionContextView,
     user_id: UUID,
     workspace_id: UUID,
-) -> ExplorationState:
-    """按当前权限和编辑中版本读取材料，主代理与协作成员使用相同的目标校验。"""
+) -> tuple[ExplorationState, OntologyVersionRecord]:
+    """主代理与协作成员使用相同的工作区、读权限和会话绑定校验。"""
     await AuthorizationService(db).require(workspace_id, user_id, Permission.ONTOLOGY_READ)
-    version = await _resolve_target(db, context, user_id, workspace_id)
+    version = await _bound_version(db, context, workspace_id)
     state = _state(context)
     if context.target_kind != TARGET_KIND or version.id != state.version_id:
         raise AgentException.message("本轮业务画布目标版本已变化", status_code=409)
     state.canvas = canvas_ops.normalize_canvas(state.canvas)
     state.canvas_version = state.canvas["revision"]
     state.version_number = version.version_number
-    return state
+    return state, version
 
 
 async def _collaboration_source(
@@ -1434,7 +1697,8 @@ async def _collaboration_source(
     workspace_id: UUID,
 ) -> CollaborationSource:
     """完整的草稿数据和文档不分发给成员。"""
-    state = await _authorized_canvas(db, context, user_id, workspace_id)
+    state, version = await _authorized_target(db, context, user_id, workspace_id)
+    _require_editable(version)
     details = {
         "ontology_id": state.ontology_id,
         "ontology_name": state.ontology_name,
@@ -1471,8 +1735,11 @@ async def question_ledger(
     gaps: dict[str, str] = {}
     for gate in readiness["gates"]:
         if gate["key"] == "questions":
-            for issue in gate["blocking"]:
-                if issue["code"] == "exploration_question_answer_unapplied":
+            for issue in gate["blocking"] + gate["advisory"]:
+                if issue["code"] in {
+                    "exploration_question_answer_unapplied",
+                    "exploration_question_target_unverified",
+                }:
                     gaps[issue["id"]] = issue["message"]
     for row, record in zip(rows, records, strict=True):
         row["options"] = list(record.options or [])
@@ -1491,7 +1758,17 @@ async def _prompt_material(
     db: AsyncSession, context: SessionContextView, user_id: UUID, workspace_id: UUID,
 ) -> str:
     """账本和版本随请求更新，绕开历史摘要和缓存的未决计数。"""
-    state = await _authorized_canvas(db, context, user_id, workspace_id)
+    state, version = await _authorized_target(db, context, user_id, workspace_id)
+    # 正式试跑通过后版本即冻结，主代理仍需根据本轮工具回执收尾。此时不再注入画布与账本。
+    if version.node_kind == "draft" and version.lifecycle_status == "trial_ready":
+        frozen = {
+            "version_id": state.version_id,
+            "version_number": state.version_number,
+            "lifecycle_status": version.lifecycle_status,
+            "editable": False,
+        }
+        return render_exploration_material(frozen, [])
+    _require_editable(version)
     readiness, rows = await question_ledger(db, context.id, state.canvas)
     pending = [row for row in rows if row["status"] == "open" or "gate_issue" in row]
     summary = {
@@ -1518,6 +1795,7 @@ _EXPLORATION_CONTEXT_KIND = ContextKind(
     builtin_skills=("ontology-modeling",),
     prompt_fragment=render_exploration,
     prompt_limits=EXPLORATION_LIMITS,
+    guard_tool_markup=True,
     prompt_material=_prompt_material,
     resolve_target=_resolve_target,
     can_write=_can_write,

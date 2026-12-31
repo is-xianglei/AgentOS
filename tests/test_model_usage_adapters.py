@@ -252,8 +252,14 @@ def test_anthropic_unknown_cache_preserves_known_partial_amount(
     assert call.output_tokens == 0
 
 
-def test_anthropic_structured_thinking_stream_observes_tool_deltas(
+@pytest.mark.parametrize(
+    ("effort", "max_tokens"),
+    [(Effort.HIGH, None), (Effort.FAST, 131072)],
+)
+def test_anthropic_structured_stream_observes_tool_deltas(
     monkeypatch: pytest.MonkeyPatch,
+    effort: Effort,
+    max_tokens: int | None,
 ) -> None:
     arguments = {
         "type": "content_block_delta",
@@ -275,7 +281,7 @@ def test_anthropic_structured_thinking_stream_observes_tool_deltas(
     )
     client = _mock_sdk(monkeypatch, "anthropic", events)
     calls: list[ModelCall] = []
-    settings = _settings(calls, effort=Effort.HIGH)
+    settings = replace(_settings(calls, effort=effort), max_tokens=max_tokens)
     result = asyncio.run(client.complete_structured(_STRUCTURED, settings))
     assert result.answer == 42
     (call,) = calls

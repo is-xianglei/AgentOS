@@ -26,6 +26,7 @@ from harness.app.ports import (
 )
 from harness.domain.context import Context, PromptBlock
 from harness.domain.messages import AssistantMessage
+from harness.domain.output_guard import InvalidToolOutput, ToolMarkupGuard
 from harness.domain.prompts.model_retry import INVALID_TOOL_ARGUMENTS, OUTPUT_LIMIT_RETRY
 from runtime.stream_assembler import TurnEventAssembler
 
@@ -34,6 +35,31 @@ logger = logging.getLogger(__name__)
 
 async def _replay(events: list[ModelStreamEvent]) -> AsyncGenerator[ModelStreamEvent]:
     for event in events:
+        yield event
+
+
+async def _guard_output(
+    stream: AsyncIterator[ModelStreamEvent], *, allow_tools: bool,
+) -> AsyncGenerator[ModelStreamEvent]:
+    """可疑片段在检查通过前不送入 SSE。终局文本与增量可能不同，必须各自检查。"""
+    guard = ToolMarkupGuard()
+    pending: list[ModelStreamEvent] = []
+    async for event in stream:
+        if event.kind is ModelEventKind.TEXT_DELTA:
+            guard.feed(event.text)
+        if event.kind is ModelEventKind.TURN_RESULT and event.result is not None:
+            guard.feed("", final=True)
+            ToolMarkupGuard().feed(event.result.text, final=True)
+        if not allow_tools and (
+            event.kind is ModelEventKind.TOOL_USE or (event.result and event.result.tool_calls)
+        ):
+            raise InvalidToolOutput("禁用工具的收尾请求返回了工具调用，已停止发布")
+        if guard.pending:
+            pending.append(event)
+            continue
+        for item in pending:
+            yield item
+        pending.clear()
         yield event
 
 
@@ -54,6 +80,7 @@ class AgentStep:
         report_context_usage: bool = False,
         retry_bus: RunBus | None = None,
         turn_id: UUID | None = None,
+        guard_tool_markup: bool = False,
     ) -> None:
         if isinstance(llm, ResolvedModel):
             self._model = llm
@@ -64,6 +91,7 @@ class AgentStep:
         self._report_context_usage = report_context_usage
         self._retry_bus = retry_bus
         self._turn_id = turn_id
+        self._guard_tool_markup = guard_tool_markup
         self.defer_answer: bool = False
         self._pending_answer: tuple[list[ModelStreamEvent], ContextWindow | None] | None = None
 
@@ -81,6 +109,10 @@ class AgentStep:
                 settings = replace(settings, usage=attempt_usage)
             try:
                 return await self._generate(context, settings)
+            except InvalidToolOutput as exc:
+                if bus is not None and watermark is not None and not self.defer_answer:
+                    await bus.discard_model_attempt(watermark)
+                raise AgentException.message(str(exc)) from exc
             except ModelOutputLimitError as exc:
                 logger.warning(
                     "模型输出达到上限，准备重新生成工具调用",
@@ -161,6 +193,8 @@ class AgentStep:
         async with AsyncExitStack() as stack:
             if isinstance(stream, AsyncGenerator):
                 stack.push_async_callback(stream.aclose)
+            if self._guard_tool_markup:
+                stream = _guard_output(stream, allow_tools=bool(context.tools))
             if self.defer_answer:
                 # 只有终局才知道是否带工具。装配前暂存，过期候选和失败重试均不消耗块编号或水位。
                 events = [event async for event in stream]
