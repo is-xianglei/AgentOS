@@ -17,9 +17,12 @@ from core.responses import PageResponse
 
 
 class WorkspaceCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     name: str = Field(min_length=1, max_length=255, description="工作区名称")
     slug: str = Field(min_length=1, max_length=64, description="工作区标识(URL友好)")
     display_name: str = Field(min_length=1, max_length=255, description="显示名称")
+    description: str | None = Field(default=None, max_length=500, description="工作区描述")
     logo_url: str | None = Field(default=None, max_length=512, description="Logo URL")
     workspace_type: Literal["personal", "team", "enterprise"] = Field(
         default="team", description="工作区类型: personal/team/enterprise"

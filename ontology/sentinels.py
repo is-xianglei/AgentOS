@@ -366,7 +366,7 @@ def validate_action(
                     if verdict.get("valid") is False:
                         errors.extend(str(item) for item in verdict.get("errors") or ["校验未通过"])
                 elif verdict is False:
-                    errors.append(f"校验函数「{display_name(fn)}」未通过")
+                    errors.append(fn.get("error_message") or f"校验函数「{display_name(fn)}」未通过")
     for rule in action.get("rules") or []:
         if not isinstance(rule, Mapping) or not rule.get("enabled", True):
             continue

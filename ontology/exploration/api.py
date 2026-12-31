@@ -4,15 +4,19 @@ REST 只读画布与账本；画布的所有修改走 Agent 工具。创建会�
 ``/api/sessions/messages`` 与 SSE，不在这里重复一套聊天接口。
 """
 
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Query, Request
 
-from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession
+from api.deps import CurrentUser, CurrentWorkspaceId, DatabaseSession, get_model_resolver
 from core.responses import ApiResponse, ok
+from harness.app.ports import ModelResolver
 from ontology.exploration import service as exploration_scripts
 from ontology.exploration.schemas import (
     CanvasResponse,
+    DiagramKind,
+    DiagramResponse,
     ExplorationDocumentCreateRequest,
     ExplorationDocumentItem,
     ExplorationDocumentSummary,
@@ -120,6 +124,28 @@ async def get_exploration_canvas(
         current_user.id,
         ontology_id,
         session_id,
+    )
+    return ok(data, request)
+
+
+@router.get(
+    "/{ontology_id}/exploration/sessions/{session_id}/diagram",
+    summary="读取业务画布的对象关系图、流程图、状态图或时序图",
+    response_model=ApiResponse[DiagramResponse],
+)
+async def get_exploration_diagram(
+    ontology_id: UUID,
+    session_id: UUID,
+    kind: DiagramKind,
+    request: Request,
+    current_user: CurrentUser,
+    workspace_id: CurrentWorkspaceId,
+    name: Annotated[str | None, Query(max_length=200, description="流程、场景或对象名")] = None,
+    *,
+    db: DatabaseSession,
+) -> dict[str, Any]:
+    data = await exploration_scripts.diagram_response(
+        db, workspace_id, current_user.id, ontology_id, session_id, kind, name,
     )
     return ok(data, request)
 
@@ -256,8 +282,13 @@ async def create_exploration_draft(
     request: Request,
     current_user: CurrentUser,
     workspace_id: CurrentWorkspaceId,
+    models: Annotated[ModelResolver, Depends(get_model_resolver)],
     *, db: DatabaseSession,
 ):
+    # 保留“未选择”和“明确切回默认”的区别，不能让 Schema 默认值覆盖会话档位。
+    model_options = payload.model_dump(
+        include={"model_provider_id", "thinking_effort"}, exclude_unset=True,
+    )
     data = await exploration_scripts.generate_session_draft(
         db,
         workspace_id,
@@ -265,6 +296,9 @@ async def create_exploration_draft(
         ontology_id,
         session_id,
         payload.document_id,
+        models=models,
+        model_options=model_options or None,
+        before_inference=db.commit,
     )
     return ok(data, request)
 

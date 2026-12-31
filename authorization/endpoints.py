@@ -276,7 +276,7 @@ ENDPOINTS: dict[str, dict[Permission, set[str]]] = {
         },
         Permission.ONTOLOGY_READ: {
             "list_exploration_sessions", "get_exploration_session", "get_exploration_canvas",
-            "list_exploration_questions", "get_exploration_readiness",
+            "list_exploration_questions", "get_exploration_readiness", "get_exploration_diagram",
             "list_exploration_documents", "get_exploration_document", "list_exploration_drafts",
             "get_exploration_draft",
         },

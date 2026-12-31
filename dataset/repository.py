@@ -52,7 +52,11 @@ class DatasetRepository:
             stmt = stmt.where(DatasetRecord.workspace_id == workspace_id)
         if for_share:
             # 导入本体时，校验过的映射源在关联写入前不能被删除或改列。
-            stmt = stmt.order_by(DatasetRecord.id).with_for_update(read=True)
+            stmt = (
+                stmt.order_by(DatasetRecord.id)
+                .with_for_update(read=True)
+                .execution_options(populate_existing=True)
+            )
         return {record.id: record for record in await self.db.scalars(stmt)}
 
     async def name_taken(self, workspace_id: UUID, name: str) -> bool:
@@ -132,6 +136,33 @@ class DatasetRepository:
         if not version_ids:
             return {}
         stmt = select(DatasetVersionRecord).where(DatasetVersionRecord.id.in_(set(version_ids)))
+        return {record.id: record for record in await self.db.scalars(stmt)}
+
+    async def mapping_versions(
+        self, datasets: Sequence[DatasetRecord]
+    ) -> dict[UUID, DatasetVersionRecord]:
+        """一次读取当前版本和试跑会采用的最近已批准版本，避免对每个输出单独查询。"""
+        if not datasets:
+            return {}
+        ids = [item.id for item in datasets]
+        latest = [item.latest_version_id for item in datasets if item.latest_version_id]
+        approved = (
+            select(DatasetVersionRecord.id)
+            .where(
+                DatasetVersionRecord.dataset_id.in_(ids),
+                DatasetVersionRecord.review_status.in_(("approved", "not_required")),
+            )
+            .distinct(DatasetVersionRecord.dataset_id)
+            .order_by(DatasetVersionRecord.dataset_id, DatasetVersionRecord.version_no.desc())
+        )
+        stmt = (
+            select(DatasetVersionRecord)
+            .where(
+                DatasetVersionRecord.dataset_id.in_(ids),
+                or_(DatasetVersionRecord.id.in_(latest), DatasetVersionRecord.id.in_(approved)),
+            )
+            .execution_options(populate_existing=True)
+        )
         return {record.id: record for record in await self.db.scalars(stmt)}
 
     async def latest_approved(self, dataset_id: UUID) -> DatasetVersionRecord | None:
@@ -262,6 +293,22 @@ class DatasetRepository:
         for pipeline_id, dataset_id in await self.db.execute(stmt):
             result.setdefault(pipeline_id, []).append(dataset_id)
         return result
+
+    async def mapping_outputs(
+        self, workspace_id: UUID, pipeline_ids: Sequence[UUID]
+    ) -> builtins.list[DatasetRecord]:
+        if not pipeline_ids:
+            return []
+        stmt = (
+            select(DatasetRecord)
+            .where(
+                DatasetRecord.workspace_id == workspace_id,
+                DatasetRecord.kind == "curated",
+                DatasetRecord.producer_pipeline_id.in_(pipeline_ids),
+            )
+            .order_by(DatasetRecord.name, DatasetRecord.id)
+        )
+        return list(await self.db.scalars(stmt))
 
     # -------------------------------------------------------------- 导入任务
 

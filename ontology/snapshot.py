@@ -244,6 +244,7 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> list[dict[str, str]]:
     for index, item in enumerate(normalized["sentinels"]):
         path = f"sentinels[{index}]"
         errors.extend(_check_name(item, path))
+        errors.extend(_check_optional_uuid(item, "source_action_id", path))
     for index, item in enumerate(normalized["mappings"]):
         path = f"mappings[{index}]"
         errors.extend(_check_optional_uuid(item, "target_object_type_id", path))
@@ -291,6 +292,7 @@ REFERENCE_COLLECTIONS = {
     "reference_type": "object_types",
     "link_type_id": "link_types",
     "action_id": "actions",
+    "source_action_id": "actions",
     "target_action_id": "actions",
     "function_id": "functions",
     "validation_function_id": "functions",

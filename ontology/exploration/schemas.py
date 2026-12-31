@@ -8,6 +8,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from model_service.schemas import ThinkingEffort
+from ontology.exploration.mapping_schemas import PendingMapping
+
 
 class ExplorationState(BaseModel):
     """探索上下文的小工作态：绑定目标 + 画布 + 画布版本 + 未决问题计数。"""
@@ -22,6 +25,7 @@ class ExplorationState(BaseModel):
     canvas_version: int = 0
     open_blocking: int = 0
     open_advisory: int = 0
+    pending_mapping: PendingMapping | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class GateIssue(BaseModel):
@@ -92,6 +96,10 @@ class ExplorationDraftSummary(BaseModel):
 
 
 class ExplorationDraftItem(ExplorationDraftSummary):
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    model_notes: list[str] = Field(default_factory=list)
+    reused_items: list[dict[str, Any]] = Field(default_factory=list)
     snapshot: dict[str, list[dict[str, Any]]] = Field(description="供审阅的转换结果，包含属性与入参")
     created_items: list[dict[str, Any]] = Field(default_factory=list)
     skipped_items: list[dict[str, Any]] = Field(default_factory=list)
@@ -103,6 +111,12 @@ class ExplorationDraftCreateRequest(BaseModel):
     document_id: UUID | None = Field(
         default=None,
         description="基于哪份文档生成；省略时用最新 current 文档",
+    )
+    model_provider_id: UUID | None = Field(
+        default=None, description="探索对话当前选中的模型；省略沿用会话，显式 null 跟随默认模型",
+    )
+    thinking_effort: ThinkingEffort = Field(
+        default="fast", description="探索对话当前选择的思考强度；省略沿用会话",
     )
 
 
@@ -179,6 +193,14 @@ class CanvasResponse(BaseModel):
     blocking_open: int
     readiness: GateSummary
     editable: bool
+
+
+type DiagramKind = Literal["er", "flow", "state", "sequence"]
+
+
+class DiagramResponse(BaseModel):
+    mermaid: str = Field(description="从当前业务画布渲染的 Mermaid 图示")
+    canvas_version: int = Field(description="用于渲染图示的画布版本")
 
 
 class ResolveQuestionRequest(BaseModel):

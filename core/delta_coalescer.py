@@ -1,4 +1,4 @@
-"""合并相邻的流式增量,让每条写入 Stream 的事件都值一次写入(规则照 HugAgentOS)。
+"""
 
 - 距上次刷新已超过 DELTA_FLUSH_INTERVAL_SECONDS 的增量立即发出,首个 token 不被延迟;
   否则留在缓冲里,直到间隔已到或攒满 DELTA_FLUSH_CHARS 个字符;

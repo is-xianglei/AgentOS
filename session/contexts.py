@@ -103,6 +103,8 @@ class ContextKind:
     verify_build: Callable[
         [AsyncSession, SessionContextView, UUID, UUID, int, UUID], Awaitable[bool]
     ] | None = None
+    # 仅由明确要求工具操作的上下文开启。普通聊天可自由讨论协议示例。
+    guard_tool_markup: bool = False
 
     def tools_for(self, available: frozenset[str]) -> tuple[Tool, ...]:
         """补齐场景能力，脚本等受限工具只替换已有实例。"""

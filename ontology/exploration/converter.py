@@ -1,6 +1,6 @@
 """画布到本体草稿的确定性转换：纯函数，不调 LLM，不读数据库，不做网络请求。
 
-同一输入（canvas + id_seed）永远得到同一输出，便于单测、回放与审阅。
+首次转换分配 UUID，回放同一画布并传入已生成的 id_map 可复用原有标识。
 输出四类结果：created / skipped / warnings / conflicts，每条都带来源说明。
 """
 
@@ -14,6 +14,8 @@ from typing import Any
 from uuid import UUID
 
 from ontology.exploration import canvas as canvas_ops
+from ontology.exploration.bindings import resolve_actor_object
+from ontology.exploration.relations import resolve_inverse
 
 _SNAKE_PATTERN = re.compile(r"[^A-Za-z0-9]+")
 
@@ -22,7 +24,7 @@ def _to_snake(text: str) -> str:
     return _SNAKE_PATTERN.sub("_", text.strip()).strip("_").lower()
 
 
-def _stable_id(seed: str, used_ids: dict[str, str]) -> str:
+def stable_id(seed: str, used_ids: dict[str, str]) -> str:
     if seed in used_ids:
         return used_ids[seed]
     new_id = str(uuid.uuid4())
@@ -36,7 +38,7 @@ def _snapshot_fields(
     result: list[dict[str, Any]] = []
     for field in fields:
         item = {
-            "id": _stable_id(f"{seed}:{field['name']}", id_map),
+            "id": stable_id(f"{seed}:{field['name']}", id_map),
             "name": field["name"],
             "display_name": field["display_name"],
             "type": field["type_hint"],
@@ -50,7 +52,7 @@ def _snapshot_fields(
     return result
 
 
-def _tech_name(item: Mapping[str, Any], kind: str, used_names: dict[str, str]) -> str:
+def tech_name(item: Mapping[str, Any], kind: str, used_names: dict[str, str]) -> str:
     name = str(item.get("name") or "").strip()
     if name and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name) and len(name) <= 128:
         base = name
@@ -73,7 +75,7 @@ def _display(item: Mapping[str, Any]) -> str:
     return str(item.get("display_name") or item.get("name") or "").strip()
 
 
-def _result(
+def result_item(
     kind: str,
     source_kind: str,
     canvas_id: int | None,
@@ -101,7 +103,7 @@ def convert(
     document_id: UUID | None = None,
     session_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """把画布确定性转换成快照元素。
+    """把画布转换成基础结构，规则、函数与哨兵由 draft_logic 结合需求编译。
 
     返回::
 
@@ -127,18 +129,12 @@ def convert(
     object_types: list[dict[str, Any]] = []
     link_types: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
-    functions: list[dict[str, Any]] = []
-    sentinels: list[dict[str, Any]] = []
 
     used_obj_names: dict[str, str] = {}
     used_act_names: dict[str, str] = {}
-    used_fn_names: dict[str, str] = {}
-    used_sent_names: dict[str, str] = {}
 
     # canvas object name → snapshot object_type UUID
     obj_name_to_id: dict[str, str] = {}
-    # canvas behavior name → snapshot action UUID
-    behavior_name_to_id: dict[str, str] = {}
 
     source_meta: dict[str, Any] = {}
     if document_id:
@@ -150,8 +146,8 @@ def convert(
     for obj in data["objects"]:
         canvas_id = int(obj["id"])
         seed = f"object:{canvas_id}"
-        type_id = _stable_id(seed, id_map)
-        tech = _tech_name(obj, "object", used_obj_names)
+        type_id = stable_id(seed, id_map)
+        tech = tech_name(obj, "object", used_obj_names)
         display = _display(obj) or tech
         props = _snapshot_fields(obj["attributes"], f"prop:{canvas_id}", id_map)
         primary = str(obj.get("key_attribute") or "").strip()
@@ -168,29 +164,38 @@ def convert(
         object_types.append(entry)
         obj_name_to_id[str(obj.get("name"))] = type_id
         created.append(
-            _result("object_type", "objects", canvas_id, display or tech, type_id, "从业务对象转换")
+            result_item("object_type", "objects", canvas_id, display or tech, type_id, "从业务对象转换")
         )
 
-    # ---- 2. actors (person/org only) → object_types
+    # 业务参与方可以是已有实体扮演的角色，复用实体身份，避免复制业务数据。
+    objects = {obj["name"]: obj for obj in data["objects"]}
+    reused: list[dict[str, Any]] = []
     for actor in data["actors"]:
         actor_kind = str(actor.get("kind") or "person")
         canvas_id = int(actor["id"])
         display = _display(actor)
+        bound = resolve_actor_object(actor, objects)
+        if bound is not None:
+            actor_target = obj_name_to_id[bound["name"]]
+            reason = f"主体复用业务对象「{bound['name']}」"
+            item = result_item("actor_binding", "actors", canvas_id, display, actor_target, reason)
+            reused.append(item)
+            continue
         if actor_kind not in {"person", "org"}:
             skipped.append(
-                _result(
+                result_item(
                     "actor_skipped",
                     "actors",
                     canvas_id,
                     display,
                     "",
-                    f"主体类型 {actor_kind} 不产生结构类型，只进文档",
+                    f"主体类型 {actor_kind} 保留在需求文档和关联动作来源中，不单独建对象类型",
                 )
             )
             continue
         seed = f"actor:{canvas_id}"
-        type_id = _stable_id(seed, id_map)
-        tech = _tech_name(actor, "actor", used_obj_names)
+        type_id = stable_id(seed, id_map)
+        tech = tech_name(actor, "actor", used_obj_names)
         props = _snapshot_fields(actor["attributes"], f"actor_prop:{canvas_id}", id_map)
         primary = str(actor.get("key_attribute") or "").strip()
         entry = {
@@ -205,7 +210,7 @@ def convert(
             entry["primary_key"] = primary
         object_types.append(entry)
         created.append(
-            _result(
+            result_item(
                 "object_type", "actors", canvas_id, display or tech, type_id, "从参与方（person/org）转换"
             )
         )
@@ -221,7 +226,7 @@ def convert(
             target_id = obj_name_to_id.get(target_name)
             if target_id is None:
                 skipped.append(
-                    _result(
+                    result_item(
                         "link_type_skipped",
                         "objects",
                         canvas_id,
@@ -231,10 +236,20 @@ def convert(
                     )
                 )
                 continue
+            inverse = resolve_inverse(obj["name"], relation, objects)
+            if inverse:
+                original = f"link:{objects[target_name]['id']}:{inverse['name']}"
+                original_id = stable_id(original, id_map)
+                binding = result_item(
+                    "inverse_relation", "objects", canvas_id, relation.get("name") or target_name,
+                    original_id, f"反向读取「{target_name}.{inverse['name']}」",
+                )
+                reused.append(binding)
+                continue
             rel_name = str(relation.get("name") or target_name or "").strip()
             seed = f"link:{canvas_id}:{rel_name}"
-            link_id = _stable_id(seed, id_map)
-            tech = _tech_name(
+            link_id = stable_id(seed, id_map)
+            tech = tech_name(
                 {"name": rel_name, "display_name": relation.get("display_name")},
                 "link",
                 used_obj_names,
@@ -256,7 +271,7 @@ def convert(
             }
             link_types.append(entry)
             created.append(
-                _result(
+                result_item(
                     "link_type",
                     "objects",
                     canvas_id,
@@ -267,6 +282,7 @@ def convert(
             )
 
     # ---- 4. behaviors → actions
+    actors_by_name = {actor["name"]: actor for actor in data["actors"]}
     for behavior in data["behaviors"]:
         canvas_id = int(behavior["id"])
         display = _display(behavior)
@@ -274,7 +290,7 @@ def convert(
         obj_type_id = obj_name_to_id.get(obj_name)
         if obj_type_id is None:
             skipped.append(
-                _result(
+                result_item(
                     "action_skipped",
                     "behaviors",
                     canvas_id,
@@ -285,10 +301,17 @@ def convert(
             )
             continue
         seed = f"action:{canvas_id}"
-        action_id = _stable_id(seed, id_map)
-        tech = _tech_name(behavior, "action", used_act_names)
+        action_id = stable_id(seed, id_map)
+        tech = tech_name(behavior, "action", used_act_names)
         params = _snapshot_fields(behavior["inputs"], f"param:{canvas_id}", id_map)
         requires_approval = bool(behavior.get("needs_approval"))
+        source = {**source_meta, "canvas_kind": "behaviors", "canvas_id": canvas_id}
+        actor = actors_by_name.get(behavior["actor"].strip())
+        if actor:
+            # 业务主体可回溯到原画布，不能将角色或人员名称直接当成系统授权。
+            source["actor_canvas_id"] = actor["id"]
+            source["actor_name"] = actor["name"]
+            source["actor_kind"] = actor["kind"]
         action_entry: dict[str, Any] = {
             "id": action_id,
             "name": tech,
@@ -298,151 +321,36 @@ def convert(
             "parameters": params,
             "rules": [],
             "requires_approval": requires_approval,
-            "source": {**source_meta, "canvas_kind": "behaviors", "canvas_id": canvas_id},
+            "source": source,
         }
         if behavior.get("trigger"):
             action_entry["trigger_description"] = str(behavior["trigger"])
         actions.append(action_entry)
-        behavior_name_to_id[str(behavior.get("name"))] = action_id
         created.append(
-            _result("action", "behaviors", canvas_id, display or tech, action_id, "从业务行为转换")
+            result_item("action", "behaviors", canvas_id, display or tech, action_id, "从业务行为转换")
         )
 
-    # ---- 5. rules → functions / action properties
-    for rule in data["rules"]:
-        canvas_id = int(rule["id"])
-        display = _display(rule)
-        rule_kind = str(rule.get("kind") or "constraint")
-        applies_to = str(rule.get("applies_to") or "").strip()
-        statement = str(rule.get("statement") or "").strip()
-
-        if rule_kind in {"constraint", "validation"}:
-            # 约束 / 校验规则挂到 function，以休眠态落地
-            seed = f"function:{canvas_id}"
-            fn_id = _stable_id(seed, id_map)
-            tech = _tech_name(rule, "rule", used_fn_names)
-            obj_type_id_ref = obj_name_to_id.get(applies_to)
-            action_id_ref = behavior_name_to_id.get(applies_to)
-            fn_entry: dict[str, Any] = {
-                "id": fn_id,
-                "name": tech,
-                "display_name": display or tech,
-                "description": statement,
-                "kind": rule_kind,
-                "enabled": False,
-                "expression": "",  # 人工形式化
-                "source": {**source_meta, "canvas_kind": "rules", "canvas_id": canvas_id},
-            }
-            if obj_type_id_ref:
-                fn_entry["target_object_type_id"] = obj_type_id_ref
-            elif action_id_ref:
-                fn_entry["target_action_id"] = action_id_ref
-            if rule.get("error_message"):
-                fn_entry["error_message"] = str(rule["error_message"])
-            functions.append(fn_entry)
-            created.append(
-                _result(
-                    "function",
-                    "rules",
-                    canvas_id,
-                    display or tech,
-                    fn_id,
-                    "从约束/校验规则转换，以休眠态落地，待人工形式化",
-                )
-            )
-        elif rule_kind == "alert":
-            seed = f"sentinel:{canvas_id}"
-            sent_id = _stable_id(seed, id_map)
-            tech = _tech_name(rule, "sentinel", used_sent_names)
-            obj_type_id_ref = obj_name_to_id.get(applies_to)
-            sent_entry: dict[str, Any] = {
-                "id": sent_id,
-                "name": tech,
-                "display_name": display or tech,
-                "description": statement,
-                "kind": "threshold",
-                "muted": True,
-                "condition": "",  # 人工形式化
-                "source": {**source_meta, "canvas_kind": "rules", "canvas_id": canvas_id},
-            }
-            if obj_type_id_ref:
-                sent_entry["target_object_type_id"] = obj_type_id_ref
-            sentinels.append(sent_entry)
-            created.append(
-                _result(
-                    "sentinel",
-                    "rules",
-                    canvas_id,
-                    display or tech,
-                    sent_id,
-                    "从预警规则转换，以静默态落地，待人工配置触发条件",
-                )
-            )
-        else:
-            skipped.append(
-                _result(
-                    "rule_skipped",
-                    "rules",
-                    canvas_id,
-                    display,
-                    "",
-                    f"规则类型 {rule_kind} 只进需求文档，不产生结构元素",
-                )
-            )
-
-    # ---- 6. events → sentinels (muted)
-    for event in data["events"]:
-        canvas_id = int(event["id"])
-        display = _display(event)
-        source = str(event.get("source") or "").strip()
-        seed = f"event_sentinel:{canvas_id}"
-        sent_id = _stable_id(seed, id_map)
-        tech = _tech_name(event, "event", used_sent_names)
-        sent_entry = {
-            "id": sent_id,
-            "name": tech,
-            "display_name": display or tech,
-            "description": str(event.get("description") or ""),
-            "kind": "event",
-            "muted": True,
-            "trigger_source": source,
-            "payload_fields": [str(p) for p in event.get("payload") or [] if str(p).strip()],
-            "condition": "",
-            "source": {**source_meta, "canvas_kind": "events", "canvas_id": canvas_id},
-        }
-        sentinels.append(sent_entry)
-        created.append(
-            _result(
-                "sentinel",
-                "events",
-                canvas_id,
-                display or tech,
-                sent_id,
-                "从业务事件转换，以静默态落地，待人工配置",
-            )
-        )
-
-    # ---- 7. scenarios / processes → 业务画布和需求文档
+    # 流程与场景用于审阅和核对编译覆盖，不直接生成运行时工作流。
     for scenario in data["scenarios"]:
         skipped.append(
-            _result(
+            result_item(
                 "scenario_skipped",
                 "scenarios",
                 int(scenario["id"]),
                 _display(scenario),
                 "",
-                "业务场景保留在业务画布和需求文档中",
+                "业务场景用于需求文档和编译覆盖检查，不单独生成工作流",
             )
         )
     for process in data["processes"]:
         skipped.append(
-            _result(
+            result_item(
                 "process_skipped",
                 "processes",
                 int(process["id"]),
                 _display(process),
                 "",
-                "业务流程保留在业务画布和需求文档中",
+                "业务流程用于需求文档和编译覆盖检查，不单独生成工作流",
             )
         )
 
@@ -450,14 +358,15 @@ def convert(
         "object_types": object_types,
         "link_types": link_types,
         "actions": actions,
-        "functions": functions,
-        "sentinels": sentinels,
+        "functions": [],
+        "sentinels": [],
         "mappings": [],
         "link_mappings": [],
     }
     return {
         "snapshot": snapshot,
         "created": created,
+        "reused": reused,
         "skipped": skipped,
         "warnings": warnings,
         "conflicts": conflicts,

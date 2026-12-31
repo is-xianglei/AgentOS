@@ -8,6 +8,7 @@ EXPLORATION_KIND = "ontology_exploration"
 TARGET_KIND = "ontology_draft_version"
 EXPLORATION_TOOLS = (
     "get_canvas_elements",
+    "get_canvas_diagnostics",
     "get_exploration_questions",
     "get_draft_detail",
     "upsert_elements",
@@ -18,4 +19,9 @@ EXPLORATION_TOOLS = (
     "show_diagram",
     "generate_draft",
     "apply_draft",
+    "search_mapping_sources",
+    "get_mapping_context",
+    "preview_data_mappings",
+    "apply_data_mappings",
+    "run_mapping_trial",
 )

@@ -2,7 +2,7 @@
 
 不调用模型；只做选取、转义与拼接。图种类：
 - er：对象、属性与关系
-- flow：流程步骤与分支
+- flow：流程或场景的步骤与分支
 - state：对象状态枚举与行为迁移
 - sequence：场景 / 流程的参与者与步骤
 """
@@ -15,6 +15,8 @@ from typing import Any
 
 from ontology.errors import ontology_error
 from ontology.exploration import canvas as canvas_ops
+from ontology.exploration.bindings import resolve_state_property
+from ontology.exploration.flow_analysis import FlowEdge, analyze_flow
 
 _KIND_ALIASES = {
     "er": "er",
@@ -126,134 +128,240 @@ def _er(canvas: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _select_path(
+    data: Mapping[str, Any], name: str | None, *, prefer_process: bool
+) -> tuple[Mapping[str, Any], bool]:
+    """指定名称时跨流程、场景定位。省略时保持流程图优先流程、时序图优先场景。"""
+    processes = data["processes"]
+    scenarios = data["scenarios"]
+    if not name:
+        if processes and (prefer_process or not scenarios):
+            return _select(processes, name, "业务流程"), True
+        return _select(scenarios, name, "业务场景"), False
+
+    wanted = _text(name)
+    matches = []
+    for items, is_process in ((processes, True), (scenarios, False)):
+        for item in items:
+            if wanted in {_text(item["name"]), _display(item)}:
+                matches.append((item, is_process))
+    if len(matches) > 1:
+        raise ontology_error(
+            "exploration_diagram_target_required",
+            f"「{wanted}」匹配到多个流程或场景，请指定唯一的名称",
+        )
+    if not matches:
+        raise ontology_error(
+            "exploration_diagram_target_missing", f"找不到名为「{wanted}」的流程或场景"
+        )
+    return matches[0]
+
+
+def _diagram_path(
+    data: Mapping[str, Any], name: str | None, *, flow: bool
+) -> tuple[Mapping[str, Any], bool, list[FlowEdge]]:
+    path, is_process = _select_path(data, name, prefer_process=flow)
+    if not is_process:
+        reference = path["process_ref"].strip()
+        # 旧文本分支没有明确起点与去向，禁止把场景自己的分支静默替换成流程主路径。
+        if (flow or (reference and not path["steps"])) and any(
+            isinstance(branch, str) for branch in path["branches"]
+        ):
+            raise ontology_error(
+                "exploration_diagram_target_missing",
+                "场景存在未指定步骤的文本分支，请补齐分支起止步骤和条件后再出图",
+            )
+        if reference and not path["steps"] and not path["branches"]:
+            process = next((p for p in data["processes"] if p["name"] == reference), None)
+            if process is None:
+                raise ontology_error(
+                    "exploration_diagram_target_missing",
+                    f"场景「{_display(path)}」引用的流程「{reference}」不存在",
+                )
+            # 主路径沿用流程的步骤、分支与行为绑定。场景可有自己的目标和验收口径。
+            path = {
+                **process,
+                "goal": path.get("goal") or process.get("goal"),
+                "expected_outcome": path.get("expected_outcome") or process.get("expected_outcome"),
+            }
+            is_process = True
+    edges, issues = analyze_flow(path, is_process=is_process)
+    if issues:
+        raise ontology_error(
+            "exploration_diagram_target_missing",
+            f"「{_display(path)}」分支检查未通过：" + "；".join(issues[:8]),
+        )
+    return path, is_process, edges
+
+
 def _flow(canvas: Mapping[str, Any], name: str | None) -> str:
     data = canvas_ops.normalize_canvas(canvas)
-    process = _select(data["processes"], name, "业务流程")
-    steps = process.get("steps") or []
+    path, is_process, edges = _diagram_path(data, name, flow=True)
+    if is_process:
+        steps = canvas_ops.ordered_steps(path)
+    else:
+        steps = [{"seq": index, "name": step} for index, step in enumerate(path["steps"], 1)]
     if not steps:
         raise ontology_error(
             "exploration_diagram_target_missing",
-            f"流程「{_text(process.get('name'))}」还没有步骤，无法出图",
+            f"「{_display(path)}」还没有步骤，无法出图",
         )
     lines = ["flowchart TD"]
+    start = " · ".join(value for value in (path.get("goal"), path.get("trigger")) if value)
+    if start:
+        lines.append(f'  S0(["{_label(start)}"])')
+        lines.append("  S0 --> S1")
     actor_display = {
         _text(actor.get("name")): _display(actor) or _text(actor.get("name"))
         for actor in data["actors"]
     }
-    key_to_node: dict[str, str] = {}
+    behavior_display = {item["name"]: _display(item) for item in data["behaviors"]}
+    decisions = {edge.source for edge in edges if edge.condition}
     for index, step in enumerate(steps, start=1):
         node = f"S{index}"
-        title = f"{step.get('seq')}. {_text(step.get('name'))}" if step.get("seq") else _text(step.get("name"))
+        title = _text(step.get("name"))
+        if step.get("seq"):
+            title = f"{step['seq']}. {title}"
         actor = _text(step.get("actor"))
+        behavior = _text(step.get("behavior"))
         detail = " · ".join(
             value
-            for value in (actor_display.get(actor, actor), _text(step.get("behavior")))
+            for value in (actor_display.get(actor, actor), behavior_display.get(behavior, behavior))
             if value
         )
-        lines.append(f'  {node}["{_label(title + (f"<br/>{detail}" if detail else ""))}"]')
-        if step.get("name"):
-            key_to_node[_text(step.get("name"))] = node
-        if step.get("seq") is not None:
-            key_to_node[str(step.get("seq"))] = node
-    for index in range(len(steps) - 1):
-        lines.append(f"  S{index + 1} --> S{index + 2}")
-    for branch in process.get("branches") or []:
-        source = key_to_node.get(_text(branch.get("from_step")))
-        target = key_to_node.get(_text(branch.get("to_step")))
-        if source is None or target is None:
-            continue
-        label = _text(branch.get("condition")) or _text(branch.get("kind"))
-        if label:
-            lines.append(f'  {source} -->|"{_label(label)}"| {target}')
+        label = _label(f"{title}<br/>{detail}" if detail else title)
+        if index in decisions:
+            lines.append(f'  {node}{{"{label}"}}')
         else:
-            lines.append(f"  {source} --> {target}")
+            lines.append(f'  {node}["{label}"]')
+    lines.append(f'  SE(["{_label(path.get("expected_outcome") or "结束")}"])')
+    for edge in edges:
+        target = "SE" if edge.target is None else f"S{edge.target}"
+        if not edge.condition:
+            lines.append(f"  S{edge.source} --> {target}")
+            continue
+        label = edge.condition
+        if edge.kind and edge.kind != "normal":
+            branch_kind = "异常" if edge.kind == "exception" else edge.kind
+            label = f"{branch_kind} · {label}"
+        lines.append(f'  S{edge.source} -->|"{_label(label)}"| {target}')
     return "\n".join(lines)
 
 
 def _state(canvas: Mapping[str, Any], name: str | None) -> str:
     data = canvas_ops.normalize_canvas(canvas)
-    candidates = []
-    for obj in data["objects"]:
-        for attribute in obj.get("attributes") or []:
-            if attribute.get("enum"):
-                candidates.append(obj)
-                break
-    obj = _select(candidates, name, "带状态枚举的对象")
-    status_attribute = next(
-        (
-            attribute
-            for attribute in obj.get("attributes") or []
-            if attribute.get("enum")
-            and _text(attribute.get("name")) in {"status", "state"}
-        ),
-        None,
-    ) or next(
-        attribute for attribute in obj.get("attributes") or [] if attribute.get("enum")
-    )
-    values = [_text(value) for value in status_attribute.get("enum") or [] if _text(value)]
-    if not values:
-        raise ontology_error(
-            "exploration_diagram_target_missing",
-            f"对象「{_text(obj.get('name'))}」的状态枚举为空，无法出图",
-        )
-    state_ids = {value: f"s{index}" for index, value in enumerate(values, start=1)}
-    lines = ["stateDiagram-v2"]
-    lines.append(f'  state "{_label(_display(obj) or obj.get("name"))}" as Obj {{')
-    lines.append(f"    [*] --> {state_ids[values[0]]}")
-    for value in values:
-        lines.append(f'    state "{_label(value)}" as {state_ids[value]}')
-    transitions: set[tuple[str, str, str]] = set()
+    related = {
+        behavior["object"].strip()
+        for behavior in data["behaviors"]
+        if behavior["from_state"].strip()
+        or behavior["to_state"].strip()
+        or behavior.get("state_property")
+    }
+    candidates = [obj for obj in data["objects"] if obj["name"] in related]
+    obj = _select(candidates, name, "已声明状态迁移或状态属性的对象")
+    properties: dict[str, dict[str, Any]] = {}
+    transitions: dict[str, set[tuple[str, str, str]]] = {}
     for behavior in data["behaviors"]:
-        if _text(behavior.get("object")) != _text(obj.get("name")):
+        if behavior["object"].strip() != obj["name"]:
             continue
-        source = _text(behavior.get("from_state"))
-        target = _text(behavior.get("to_state"))
-        if source in state_ids and target in state_ids and source != target:
-            transitions.add(
-                (
-                    source,
-                    target,
-                    _display(behavior) or _text(behavior.get("name")),
-                )
-            )
-    for source, target, label in sorted(transitions):
-        lines.append(f"    {state_ids[source]} --> {state_ids[target]} : {_label(label)}")
-    lines.append("  }")
+        try:
+            attribute = resolve_state_property(behavior, obj["attributes"])
+        except ValueError as exc:
+            details = {"behavior": behavior["name"], "object": obj["name"]}
+            raise ontology_error(
+                "exploration_diagram_target_missing",
+                f"无法定位行为「{behavior['name']}」的状态属性，{exc}",
+                details,
+            ) from exc
+        if attribute is None:
+            continue
+        field = attribute["name"]
+        properties[field] = attribute
+        source = behavior["from_state"].strip()
+        target = behavior["to_state"].strip()
+        if source and target:
+            transitions.setdefault(field, set()).add((source, target, _display(behavior)))
+
+    # 只显示已声明的迁移，不从枚举顺序推断初态。独立的属性分组且不共用节点。
+    lines = ["stateDiagram-v2"]
+    for index, field in enumerate(sorted(properties), start=1):
+        attribute = properties[field]
+        label = f"{_display(obj)} · {_display(attribute)}（{field}）"
+        lines.append(f'  state "{_label(label)}" as Obj{index} {{')
+        state_ids = {}
+        for step, value in enumerate(attribute["enum"], start=1):
+            state_ids[value] = f"s{index}_{step}"
+            lines.append(f'    state "{_label(value)}" as {state_ids[value]}')
+        for source, target, title in sorted(transitions.get(field, set())):
+            lines.append(f"    {state_ids[source]} --> {state_ids[target]} : {_label(title)}")
+        lines.append("  }")
     return "\n".join(lines)
 
 
 def _sequence(canvas: Mapping[str, Any], name: str | None) -> str:
     data = canvas_ops.normalize_canvas(canvas)
-    scenarios = data["scenarios"]
-    if scenarios:
-        item = _select(scenarios, name, "业务场景")
-        actors = [_text(actor) for actor in item.get("actors") or [] if _text(actor)]
-        steps = [_text(step) for step in item.get("steps") or [] if _text(step)]
-        title = _text(item.get("name"))
+    path, is_process, edges = _diagram_path(data, name, flow=False)
+    if is_process:
+        steps = canvas_ops.ordered_steps(path)
+        labels = [str(step.get("seq") or step["name"]) for step in steps]
     else:
-        item = _select(data["processes"], name, "业务流程")
-        actors = []
-        steps = []
-        for step in item.get("steps") or []:
-            actor = _text(step.get("actor"))
-            if actor and actor not in actors:
-                actors.append(actor)
-            title_text = f"{step.get('seq')}. {_text(step.get('name'))}" if step.get("seq") else _text(step.get("name"))
-            steps.append(title_text)
-        title = _text(item.get("name"))
+        # 场景步骤是叙述，不能将其与行为按数组下标强行配对。
+        steps = [{"name": action, "behavior": action} for action in path["behaviors"]]
+        if not steps:
+            steps = [{"name": text} for text in path["steps"]]
+        labels = [str(index) for index in range(1, len(path["steps"]) + 1)]
+
+    actors = {actor["name"]: _display(actor) for actor in data["actors"]}
+    objects = {obj["name"]: _display(obj) for obj in data["objects"]}
+    behaviors = {behavior["name"]: behavior for behavior in data["behaviors"]}
     lines = ["sequenceDiagram", "  autonumber"]
-    actor_display = {
-        _text(actor.get("name")): _display(actor) or _text(actor.get("name"))
-        for actor in data["actors"]
-    }
-    participants = actors or ["参与方"]
-    for index, actor in enumerate(participants, start=1):
-        lines.append(f"  participant P{index} as {_label(actor_display.get(actor, actor))}")
-    if not steps:
-        lines.append(f"  Note over P1: {_label(title)}（还没有步骤）")
+    participants: dict[tuple[str, str], str] = {}
+
+    def participant(kind: str, key: str, label: str) -> str:
+        # 同名主体和对象也有不同的业务角色，显示名不能作为 Mermaid 节点标识。
+        identity = (kind, key)
+        if identity not in participants:
+            node = f"P{len(participants) + 1}"
+            participants[identity] = node
+            lines.append(f"  participant {node} as {_label(label)}")
+        return participants[identity]
+
+    for name in path.get("actors") or []:
+        participant("actors", name, actors.get(name, name))
+    body = []
     for step in steps:
-        lines.append(f"  Note over P1: {_label(step)}")
-    return "\n".join(lines)
+        action = behaviors.get(_text(step.get("behavior")), {})
+        owner = _text(action.get("actor"))
+        actor = _text(step.get("actor")) or owner
+        target = _text(action.get("object"))
+        sender = participant("actors", actor, actors.get(actor, actor)) if actor else "P1"
+        title = _text(step["name"])
+        if step.get("seq"):
+            title = f"{step['seq']}. {title}"
+        if actor not in actors or target not in objects or (owner and actor != owner):
+            body.append(f"  Note over {sender}: {_label(title)}")
+            continue
+        recipient = participant("objects", target, objects[target])
+        label = _display(action)
+        if is_process and title != label:
+            label = f"{title} · {label}"
+        if action.get("trigger"):
+            label += f"（{action['trigger']}）"
+        body.append(f"  {sender}->>{recipient}: {_label(label)}")
+        if action.get("outcome"):
+            body.append(f"  {recipient}-->>{sender}: {_label(action['outcome'])}")
+
+    if not participants:
+        lines.append("  participant P1 as 参与方")
+    if not body:
+        body.append(f"  Note over P1: {_label(_display(path))}（还没有步骤）")
+    for edge in edges:
+        if edge.condition:
+            source = labels[edge.source - 1]
+            target = "结束" if edge.target is None else f"步骤 {labels[edge.target - 1]}"
+            body.append(f"  Note over P1: 步骤 {source} · {_label(edge.condition)} → {target}")
+    # 分号是 Mermaid 时序图的语句分隔符，业务结果中的分号只作标点。
+    return "\n".join(line.replace(";", "；") for line in [*lines, *body])
 
 
 def render(canvas: Mapping[str, Any], kind: str, name: str | None = None) -> str:

@@ -170,7 +170,6 @@ class OntologyRepository:
             stmt = stmt.where(OntologyRecord.domain_id == domain_id)
         total = await self.db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         rows = await self.db.scalars(
-            # 同 OpenOntology 本体列表：按创建时间倒序，编辑不改变卡片位置
             stmt.order_by(OntologyRecord.created_at.desc(), OntologyRecord.id.desc())
             .offset(offset)
             .limit(limit)

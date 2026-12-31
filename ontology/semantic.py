@@ -27,6 +27,30 @@ def document_stale(semantic: Mapping[str, Any] | None, snapshot_hash: str) -> bo
     return bool(synced) and synced != snapshot_hash
 
 
+def _actor_entity_names(canvas: Mapping[str, Any]) -> dict[int, str]:
+    """按转换顺序还原独立主体的技术名，避免把复用对象的主体算成第二个实体。"""
+    # 转换器所用的画布定义依赖本模块的 CANVAS_KINDS，检查时再引入命名规则。
+    from ontology.exploration.converter import tech_name
+
+    used: dict[str, str] = {}
+    objects: set[str] = set()
+    for obj in canvas.get("objects") or []:
+        if isinstance(obj, Mapping):
+            objects.add(str(obj.get("name") or ""))
+            tech_name(obj, "object", used)
+    names: dict[int, str] = {}
+    for actor in canvas.get("actors") or []:
+        if not isinstance(actor, Mapping) or actor.get("kind") not in ("person", "org"):
+            continue
+        # 同名主体只能复用或被身份检查拦截，两种情况都不会生成独立实体。
+        if actor.get("object_ref") or str(actor.get("name") or "") in objects:
+            continue
+        actor_id = actor.get("id")
+        if type(actor_id) is int:
+            names[actor_id] = tech_name(actor, "actor", used)
+    return names
+
+
 def semantic_issues(
     semantic: Mapping[str, Any] | None,
     snapshot: Mapping[str, Any],
@@ -54,6 +78,7 @@ def semantic_issues(
     base = normalize_snapshot(base_snapshot)
     base_objects = {str(item.get("id")) for item in base["object_types"]}
     base_actions = {str(item.get("id")) for item in base["actions"]}
+    actor_names = _actor_entity_names(canvas)
     object_names = {
         str(item.get("display_name") or item.get("name"))
         for item in canvas.get("objects") or []
@@ -66,11 +91,18 @@ def semantic_issues(
     }
     for item in current["object_types"]:
         name = display_name(item)
-        if (
-            str(item.get("id")) in base_objects
-            or name in object_names
-            or item.get("name") in object_names
-        ):
+        if str(item.get("id")) in base_objects:
+            continue
+        source = item.get("source")
+        if isinstance(source, Mapping) and source.get("canvas_kind") == "actors":
+            actor_id = source.get("canvas_id")
+            if (
+                type(actor_id) is int
+                and actor_id in actor_names
+                and actor_names[actor_id] == item.get("name")
+            ):
+                continue
+        elif name in object_names or item.get("name") in object_names:
             continue
         issues.append(
             {
@@ -78,7 +110,7 @@ def semantic_issues(
                 "kind": "objectType",
                 "id": str(item.get("id")),
                 "name": name,
-                "message": f"对象实体「{name}」在业务模型中没有对应的对象模型",
+                "message": f"对象实体「{name}」在业务模型中没有对应的对象或独立主体",
             }
         )
     for item in current["actions"]:

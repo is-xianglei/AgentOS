@@ -9,10 +9,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from types import GenericAlias
+from types import GenericAlias, UnionType
 from typing import Annotated, Any, Literal, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    create_model,
+    field_validator,
+)
 
 from core.errors import AgentException
 from ontology import snapshot as snap
@@ -20,6 +28,7 @@ from ontology.errors import ontology_error
 from ontology.semantic import CANVAS_KINDS
 
 type Cardinality = Literal["one-to-one", "one-to-many", "many-to-one", "many-to-many"]
+_Reference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 MAX_PROJECT_LIMIT = 200
 _MAX_VALIDATION_ERRORS = 20
 
@@ -72,6 +81,10 @@ class Relation(_Strict):
     cardinality: Cardinality | None = Field(
         default=None, description="关系基数，使用连字符拼写，例如 many-to-many"
     )
+    # 可选引用为空时不改变已保存画布的内容指纹，显式传 null 可清除绑定。
+    inverse_of: _Reference | None = Field(
+        default=None, exclude_if=lambda v: v is None, description="目标对象上的原关系技术名"
+    )
 
 
 class ObjectElement(_Strict):
@@ -90,6 +103,9 @@ class ActorElement(_Strict):
     display_name: str | None = Field(default=None, max_length=200)
     description: str = ""
     kind: Literal["person", "org", "system", "role"] = "person"
+    object_ref: _Reference | None = Field(
+        default=None, exclude_if=lambda v: v is None, description="主体复用的业务对象技术名"
+    )
     responsibilities: list[str] = Field(default_factory=list)
     key_attribute: str | None = Field(default=None, max_length=120)
     attributes: list[Attribute] = Field(default_factory=list)
@@ -105,6 +121,11 @@ class BehaviorElement(_Strict):
     trigger: str = ""
     inputs: list[Attribute] = Field(default_factory=list)
     outcome: str = ""
+    state_property: _Reference | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="起止状态作用的对象属性技术名。多个枚举可匹配时必须明确指定",
+    )
     from_state: str = ""
     to_state: str = ""
     constraints: list[str] = Field(default_factory=list)
@@ -119,6 +140,11 @@ class EventElement(_Strict):
     source: str = ""
     payload: list[str] = Field(default_factory=list)
     consequences: list[str] = Field(default_factory=list)
+    response_actions: list[_Reference] | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description="响应行为技术名列表，显式空列表表示仅监控",
+    )
 
 
 class RuleElement(_Strict):
@@ -129,7 +155,33 @@ class RuleElement(_Strict):
     kind: Literal["constraint", "validation", "derivation", "approval", "alert"] = "constraint"
     applies_to: str = ""
     statement: str = ""
+    expression: str | None = Field(
+        default=None, exclude_if=lambda v: v is None, description="执行表达式，独立于业务陈述"
+    )
+    computed_property: _Reference | None = Field(
+        default=None, exclude_if=lambda v: v is None, description="派生规则写入的对象属性技术名"
+    )
+    event_ref: _Reference | None = Field(
+        default=None, exclude_if=lambda v: v is None, description="预警规则关联的事件技术名"
+    )
     error_message: str = ""
+
+
+class Metric(_Strict):
+    id: int | None = Field(default=None, ge=1)
+    name: str = Field(min_length=1, max_length=120)
+    display_name: str | None = Field(default=None, max_length=200, exclude_if=lambda v: v is None)
+    formula: str = Field(default="", description="度量的定量计算口径")
+    source_objects: list[str] = Field(default_factory=list, description="来源对象技术名")
+    target: str | None = Field(default=None, exclude_if=lambda v: v is None, description="目标值")
+    description: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class ScenarioBranch(_Strict):
+    id: int | None = Field(default=None, ge=1)
+    from_step: int = Field(ge=1, description="场景步骤序号，从 1 开始")
+    to_step: int | None = Field(default=None, ge=1, description="目标步骤序号，null 表示结束")
+    condition: str = Field(min_length=1)
 
 
 class ScenarioElement(_Strict):
@@ -142,14 +194,14 @@ class ScenarioElement(_Strict):
     steps: list[str] = Field(default_factory=list)
     objects: list[str] = Field(default_factory=list)
     behaviors: list[str] = Field(default_factory=list)
-    branches: list[str] = Field(default_factory=list)
+    branches: list[ScenarioBranch | str] = Field(default_factory=list)
     expected_outcome: str = ""
     process_ref: str = ""
-    metrics: list[str] = Field(default_factory=list)
+    metrics: list[Metric | str] = Field(default_factory=list)
 
 
 class ProcessStep(_Strict):
-    """流程步骤。步骤名称放在 name，流程的显示名和描述仍属于流程。"""
+    """流程步骤。id 用于稳定更新，seq 决定执行顺序。"""
 
     id: int | None = Field(default=None, ge=1)
     seq: int | None = Field(default=None, ge=1)
@@ -158,21 +210,15 @@ class ProcessStep(_Strict):
     behavior: str = ""
     inputs: list[str] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
+    description: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ProcessBranch(_Strict):
     id: int | None = Field(default=None, ge=1)
-    from_step: str | int | None = None
-    to_step: str | int | None = None
+    from_step: str | int | None = Field(default=None, description="起始步骤的 seq 或名称")
+    to_step: str | int | None = Field(default=None, description="目标步骤的 seq 或名称，null 表示结束")
     condition: str = ""
-    kind: str = ""
-
-
-class Metric(_Strict):
-    id: int | None = Field(default=None, ge=1)
-    name: str = Field(min_length=1, max_length=120)
-    formula: str = ""
-    source_objects: list[str] = Field(default_factory=list)
+    kind: str = Field(default="", description="normal 正常分支，exception 异常分支")
 
 
 class ProcessElement(_Strict):
@@ -180,6 +226,10 @@ class ProcessElement(_Strict):
     name: str = Field(min_length=1, max_length=120)
     display_name: str | None = Field(default=None, max_length=200)
     description: str = ""
+    # 新增字段缺省时保持历史画布的内容指纹，避免无关编辑使已生成的文档和草稿失效。
+    goal: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    trigger: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    expected_outcome: str | None = Field(default=None, exclude_if=lambda v: v is None)
     steps: list[ProcessStep] = Field(default_factory=list)
     branches: list[ProcessBranch] = Field(default_factory=list)
     objects: list[str] = Field(default_factory=list)
@@ -202,9 +252,18 @@ _SUBITEMS: dict[str, tuple[str, ...]] = {
     "actors": ("attributes",),
     "behaviors": ("inputs",),
     "processes": ("steps", "branches", "metrics"),
+    "scenarios": ("branches", "metrics"),
 }
 
 _FIELD_LISTS = {"objects": "attributes", "actors": "attributes", "behaviors": "inputs"}
+
+
+def _subitem_model(annotation: object) -> type[_Strict]:
+    """场景的旧文本和结构化子项可共存，仅为结构化部分生成补丁与字段提示。"""
+    (item_type,) = get_args(annotation)
+    if get_origin(item_type) is UnionType:
+        return next(model for model in get_args(item_type) if model is not str)
+    return item_type
 
 
 def _patch_model(
@@ -219,10 +278,12 @@ def _patch_model(
         attributes = field.asdict()["attributes"]
         attributes.pop("default")
         attributes.pop("default_factory")
+        # 完整快照可省略空值，补丁中的显式 null 则表示清除原值，不能随序列化丢失。
+        attributes.pop("exclude_if", None)
         annotation: object = field.annotation
         if name in subitems:
-            (subitem_model,) = get_args(annotation)
-            annotation = GenericAlias(list, _patch_model(subitem_model, deletable=True))
+            patch = _patch_model(_subitem_model(annotation), deletable=True)
+            annotation = GenericAlias(list, patch | str if model is ScenarioElement else patch)
         # 只给未提供的字段默认值，显式 null 仍按原字段的类型校验。
         fields[name] = (
             Annotated[annotation, *field.metadata, Field(**attributes)],
@@ -267,12 +328,25 @@ def _patch_errors(
     index: int,
     exc: ValidationError,
     limit: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     """提供输入路径和修复提示，避免把原始输入或依赖库上下文回传。"""
     result: list[dict[str, Any]] = []
+    count = 0
     errors = exc.errors(include_input=False, include_url=False, include_context=False)
-    for error in errors[:limit]:
+    for error in errors:
         location = error["loc"]
+        # 去掉 Pydantic 联合类型的路径标记和备选文本分支报错，返回可原样修正的 JSON 路径。
+        if (
+            issubclass(model, ScenarioElement)
+            and len(location) >= 3
+            and location[0] in _SUBITEMS["scenarios"]
+        ):
+            if location[2] == "str":
+                continue
+            location = (*location[:2], *location[3:])
+        count += 1
+        if count > limit:
+            continue
         path = f"elements[{index}]"
         for part in location:
             path += f"[{part}]" if isinstance(part, int) else f".{part[:80]}"
@@ -285,34 +359,35 @@ def _patch_errors(
             field_model = model
             field = model.model_fields.get(str(location[0]))
             if len(location) > 1 and field is not None and get_origin(field.annotation) is list:
-                (field_model,) = get_args(field.annotation)
+                field_model = _subitem_model(field.annotation)
             feedback["message"] = "不支持此字段"
             feedback["allowed_fields"] = [
                 field.alias or name for name, field in field_model.model_fields.items()
             ]
         result.append(feedback)
-    return result
+    return result, count
 
 
 def validate_element_patches(
     kind: str,
     elements: Sequence[Mapping[str, Any]],
-) -> None:
-    """写入前汇总补丁的结构问题，保留原始补丁供合并匹配 ID 和自然键。"""
+) -> list[_Strict]:
+    """汇总结构问题，保留类型转换后的补丁，确保 ID 和序号与保存的类型一致。"""
     model = _PATCH_MODELS[kind]
+    validated = []
     errors: list[dict[str, Any]] = []
     error_count = 0
     first_error: ValidationError | None = None
     for index, element in enumerate(elements):
         try:
-            model.model_validate(element)
+            validated.append(model.model_validate(element))
         except ValidationError as exc:
             if first_error is None:
                 first_error = exc
-            error_count += exc.error_count()
             remaining = _MAX_VALIDATION_ERRORS - len(errors)
-            if remaining:
-                errors.extend(_patch_errors(model, index, exc, remaining))
+            feedback, count = _patch_errors(model, index, exc, remaining)
+            error_count += count
+            errors.extend(feedback)
     if first_error is not None:
         details = {
             "kind": kind,
@@ -320,24 +395,32 @@ def validate_element_patches(
             "error_count": error_count,
         }
         raise _invalid("画布写入参数不合法，请按字段修正后重试", details) from first_error
+    return validated
 
 
 def empty_canvas() -> dict[str, Any]:
     return {"revision": 0, **{kind: [] for kind in CANVAS_KINDS}}
 
 
+def _branch_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    """修改目标步骤仍是同一分支。旧画布中的不完整分支保留原匹配方式。"""
+    source = item.get("from_step")
+    condition = "".join((item.get("condition") or "").casefold().split())
+    if source is not None and condition:
+        return source, condition
+    return source, item.get("to_step"), condition
+
+
 def _subitem_key(kind: str, field: str, item: Mapping[str, Any]) -> tuple[Any, ...] | None:
-    if _FIELD_LISTS.get(kind) == field or (kind, field) in {
-        ("objects", "relations"), ("processes", "metrics")
-    }:
+    if _FIELD_LISTS.get(kind) == field or field in {"relations", "metrics"}:
         name = item.get("name")
         return (name,) if name else None
     if (kind, field) == ("processes", "steps"):
         if item.get("name"):
             return (item.get("seq"), item.get("name"))
         return None
-    if (kind, field) == ("processes", "branches"):
-        return (item.get("from_step"), item.get("to_step"), item.get("condition"))
+    if field == "branches":
+        return _branch_key(item)
     return None
 
 
@@ -355,7 +438,7 @@ def _assign_ids(kind: str, items: list[dict[str, Any]]) -> None:
             counter += 1
             item["id"] = counter
         for field in _SUBITEMS.get(kind, ()):
-            subitems = item.get(field) or []
+            subitems = [sub for sub in item.get(field) or [] if isinstance(sub, dict)]
             sub_used = {sub.get("id") for sub in subitems if sub.get("id") is not None}
             sub_counter = max(sub_used, default=0)
             seen: set[int] = set()
@@ -453,6 +536,29 @@ def canvas_fingerprint(canvas: Mapping[str, Any]) -> str:
     return snap.sha256_text(snap.canonical_json(content))
 
 
+def ordered_steps(process: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """按执行序号稳定排序。未补序号的步骤保留输入顺序并排在末尾，不改写画布。"""
+    steps = process.get("steps") or []
+    return sorted(steps, key=lambda step: (step.get("seq") is None, step.get("seq")))
+
+
+def process_step_index(process: Mapping[str, Any]) -> dict[int | str, int]:
+    """将唯一步骤名或 seq 映射到排序后的位置。歧义引用留给质量门提示。"""
+    positions: dict[int | str, int] = {}
+    ambiguous: set[int | str] = set()
+    for position, step in enumerate(ordered_steps(process), 1):
+        aliases: set[int | str] = {step["name"]}
+        if step.get("seq") is not None:
+            aliases.update((step["seq"], str(step["seq"])))
+        for alias in aliases:
+            if alias in positions:
+                ambiguous.add(alias)
+            positions[alias] = position
+    for alias in ambiguous:
+        del positions[alias]
+    return positions
+
+
 # ------------------------------------------------------------------ 写入
 
 
@@ -472,40 +578,61 @@ def _match_element(items: Sequence[Mapping[str, Any]], patch: Mapping[str, Any])
 
 
 def _match_subitem(
-    items: Sequence[Mapping[str, Any]], patch: Mapping[str, Any], kind: str, field: str
+    items: Sequence[Mapping[str, Any] | str],
+    patch: Mapping[str, Any],
+    kind: str,
+    field: str,
 ) -> int | None:
     patch_id = patch.get("id")
     if patch_id is not None:
         for index, item in enumerate(items):
-            if item.get("id") == patch_id:
+            if isinstance(item, Mapping) and item.get("id") == patch_id:
                 return index
         return None
     key = _subitem_key(kind, field, patch)
     if key is None:
         return None
+    matched = None
     for index, item in enumerate(items):
-        if _subitem_key(kind, field, item) == key:
-            return index
-    return None
+        if isinstance(item, Mapping) and _subitem_key(kind, field, item) == key:
+            if field != "branches":
+                return index
+            if matched is not None:
+                raise _invalid(f"{kind}.branches 存在重复分支条件，请按子项 ID 精确修改")
+            matched = index
+    return matched
 
 
 def _merge_subitems(
-    existing: Sequence[Mapping[str, Any]],
+    existing: Sequence[dict[str, Any] | str],
     patches: Sequence[Any],
     kind: str,
     field: str,
     owner: str,
-) -> list[dict[str, Any]]:
+    branch_keys: set[tuple[Any, ...]],
+) -> list[dict[str, Any] | str]:
     # 显式传 [] 是清空整表；没有提供这个字段时调用方不会进来。
     if not patches:
+        if field == "branches":
+            branch_keys.clear()
         return []
     if _FIELD_LISTS.get(kind) == field:
         named_patches = [
             patch for patch in patches if isinstance(patch, Mapping) and not patch.get("_delete")
         ]
         _check_field_names(named_patches, kind, field, owner)
-    result = [deepcopy(dict(item)) for item in existing]
+    result = deepcopy(list(existing))
+    # 场景的文本列表仍整体替换文本部分。结构化补丁不丢弃旧文本，只有 [] 清空整表。
+    if kind == "scenarios":
+        texts = [item for item in patches if isinstance(item, str)]
+        if texts == [item for item in existing if isinstance(item, str)]:
+            patches = [item for item in patches if not isinstance(item, str)]
+        elif texts:
+            result = [item for item in result if not isinstance(item, str)]
     for patch in patches:
+        if kind == "scenarios" and isinstance(patch, str):
+            result.append(patch)
+            continue
         if not isinstance(patch, Mapping):
             raise _invalid(f"{kind}.{field} 的子项必须是对象")
         item = deepcopy(dict(patch))
@@ -513,23 +640,36 @@ def _merge_subitems(
         index = _match_subitem(result, item, kind, field)
         if delete:
             if index is not None:
-                result.pop(index)
+                removed = result.pop(index)
+                if field == "branches" and isinstance(removed, Mapping):
+                    branch_keys.discard(_branch_key(removed))
             continue
         if index is not None:
             current = result[index]
-            if item.get("id") is not None and item["id"] != current.get("id"):
-                raise _invalid(f"{kind}.{field} 子项 ID {item['id']} 不存在")
+            assert isinstance(current, dict)  # 只有结构化子项能按 ID 或自然键命中。
             item.pop("id", None)
-            result[index] = {**current, **item}
+            item = {**current, **item}
+            result[index] = item
         else:
             if item.get("id") is not None:
                 raise _invalid(f"{kind}.{field} 子项 ID {item['id']} 不存在")
             result.append(item)
+        if field == "branches":
+            key = _branch_key(item)
+            if key in branch_keys:
+                raise _invalid(
+                    f"{kind}「{owner}」同一批写入存在重复分支条件，请核对起点和条件",
+                    {"kind": kind, "field": field, "name": owner, "from_step": key[0]},
+                )
+            branch_keys.add(key)
     return result
 
 
 def _merge_element(
-    existing: Mapping[str, Any] | None, patch: Mapping[str, Any], kind: str
+    existing: Mapping[str, Any] | None,
+    patch: Mapping[str, Any],
+    kind: str,
+    branch_keys: set[tuple[Any, ...]],
 ) -> dict[str, Any]:
     merged = deepcopy(dict(existing or {}))
     for key, value in patch.items():
@@ -537,7 +677,9 @@ def _merge_element(
             continue
         if key in _SUBITEMS.get(kind, ()) and isinstance(value, list):
             owner = str(patch.get("name") or merged.get("name") or "")
-            merged[key] = _merge_subitems(merged.get(key) or [], value, kind, key, owner)
+            merged[key] = _merge_subitems(
+                merged.get(key) or [], value, kind, key, owner, branch_keys,
+            )
         else:
             merged[key] = deepcopy(value)
     if not str(merged.get("name") or "").strip():
@@ -552,7 +694,7 @@ def merge_elements(
     *,
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
-    """按 id / name 增量写入元素；返回新画布（revision 已加 1）。"""
+    """按 id / name 增量写入元素，内容有变化才推进 revision。"""
     if kind not in CANVAS_KINDS:
         raise _invalid(f"未知的画布类别: {kind}", {"kind": kind})
     data = normalize_canvas(canvas)
@@ -560,20 +702,26 @@ def merge_elements(
     if expected_revision is not None and expected_revision != current:
         raise _conflict(expected_revision, current)
     items = list(data[kind])
-    for patch in elements:
-        if not isinstance(patch, Mapping):
-            raise _invalid(f"{kind} 的元素必须是对象")
-        item = deepcopy(dict(patch))
+    # 同一元素可能分散在本次多个补丁里，禁止按自然键静默覆盖刚提交的另一条分支。
+    branch_keys: dict[int, set[tuple[Any, ...]]] = {}
+    for patch in validate_element_patches(kind, elements):
+        item = patch.model_dump(exclude_unset=True, by_alias=True)
         index = _match_element(items, item)
         if index is None:
             if item.get("id") is not None:
                 raise _invalid(f"{kind} 元素 ID {item['id']} 不存在")
-            items.append(_merge_element(None, item, kind))
+            keys = branch_keys.setdefault(len(items), set())
+            items.append(_merge_element(None, item, kind, keys))
         else:
-            items[index] = _merge_element(items[index], item, kind)
-    data[kind] = items
-    data["revision"] = current + 1
-    return normalize_canvas(data)
+            keys = branch_keys.setdefault(index, set())
+            items[index] = _merge_element(items[index], item, kind, keys)
+    normalized = _validate_items(kind, items)
+    _assign_ids(kind, normalized)
+    if normalized != data[kind]:
+        data[kind] = normalized
+        _check_unique_names(data)
+        data["revision"] = current + 1
+    return data
 
 
 def remove_elements(
@@ -608,6 +756,12 @@ def remove_elements(
 # ------------------------------------------------------------------ 读取
 
 
+def element_fields(kind: str) -> frozenset[str]:
+    if kind not in _MODELS:
+        raise _invalid(f"未知的画布类别: {kind}", {"kind": kind})
+    return frozenset(_MODELS[kind].model_fields)
+
+
 def project_elements(
     canvas: Mapping[str, Any],
     kind: str | None = None,
@@ -615,6 +769,9 @@ def project_elements(
     nested_field: str | None = None,
     offset: int = 0,
     limit: int = 100,
+    *,
+    element_id: int | None = None,
+    element_name: str | None = None,
 ) -> dict[str, Any]:
     """读画布的投影：按类别、字段、子项分页；返回 canvas_version 与总数。"""
     if kind is not None and kind not in CANVAS_KINDS:
@@ -625,11 +782,18 @@ def project_elements(
         raise _invalid(f"limit 必须在 1～{MAX_PROJECT_LIMIT} 之间")
     data = normalize_canvas(canvas)
     kinds = (kind,) if kind is not None else CANVAS_KINDS
+    if element_id is not None or element_name is not None:
+        if kind is None:
+            raise _invalid("按元素 ID 或技术名查询时必须指定 kind")
+        data[kind] = [
+            item for item in data[kind]
+            if (element_id is None or item["id"] == element_id)
+            and (element_name is None or item["name"] == element_name)
+        ]
     if fields is not None:
         if kind is None:
             raise _invalid("按字段投影时必须指定 kind")
-        allowed = set(_MODELS[kind].model_fields)
-        unknown = set(fields) - allowed
+        unknown = set(fields) - element_fields(kind)
         if unknown:
             raise _invalid("字段不在该类别里", {"fields": sorted(unknown)})
     if nested_field is not None:
@@ -644,7 +808,7 @@ def project_elements(
                     {
                         "element_id": item.get("id"),
                         "element_name": item.get("name"),
-                        **dict(sub),
+                        **({"text": sub} if isinstance(sub, str) else sub),
                     }
                 )
         return {
